@@ -1,0 +1,16 @@
+{
+  "id": "/",
+  "name": "Ракурс — найти фотографа",
+  "short_name": "Ракурс",
+  "description": "Поиск фотографов, бронирование съёмок и личные галереи.",
+  "lang": "ru",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f8f6f1",
+  "theme_color": "#f8f6f1",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}
