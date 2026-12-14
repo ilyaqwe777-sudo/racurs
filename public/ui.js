@@ -5,7 +5,7 @@ export const escape = value => String(value ?? '').replace(/[&<>"']/g, char => (
 export const icon = name => `<i class="i icon-${name}" aria-hidden="true"></i>`;
 export const money = amount => new Intl.NumberFormat('ru-RU').format(amount) + ' ₽';
 export const formatDay = local => new Intl.DateTimeFormat('ru-RU', {
-  day: 'numeric', month: 'long', timeZone: 'UTC',
+  day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC',
 }).format(new Date(local.slice(0, 10) + 'T12:00:00Z'));
 export const slotLabel = slot => formatDay(slot.localTime) + ', ' + slot.localTime.slice(11, 16);
 export const shortTime = at => new Intl.DateTimeFormat('ru-RU', {
@@ -13,7 +13,7 @@ export const shortTime = at => new Intl.DateTimeFormat('ru-RU', {
 }).format(at);
 export const cityList = cities => cities.map(escape).join(', ');
 export const statusNames = {
-  pending: 'Ждёт ответа', quoted: 'Предложена цена', confirmed: 'Подтверждён', cancelled: 'Отменён', completed: 'Завершён',
+  pending: 'Ждёт ответа', quoted: 'Предложена цена', confirmed: 'Подтверждён', cancelled: 'Отменён', expired: 'Срок истёк', completed: 'Завершён',
 };
 export const stateBadge = status => `<span class="status status-${status}">${statusNames[status]}</span>`;
 export const noContent = (symbol, title, copy, cta = '') => `

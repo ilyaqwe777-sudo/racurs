@@ -1,0 +1,10 @@
+TensorFlow.js 4.22.0 (tf.min.cjs, renamed from tf.min.js)
+Copyright 2024 Google LLC. Apache License 2.0.
+https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js
+
+MobileNet V1 0.50 224, TensorFlow, Google. Apache License 2.0.
+https://storage.googleapis.com/tfjs-models/tfjs/mobilenet_v1_0.50_224/model.json
+https://github.com/tensorflow/models/tree/master/research/slim/nets/mobilenet
+Adapted for Rakurs. Classification layers removed after global average pooling.
+Weight shards merged and larger tensors quantized to uint8, stored as
+net.json and weights.bin. See LICENSE.txt in this directory.

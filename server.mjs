@@ -1,17 +1,25 @@
+import { visualIndex } from './visual-index.mjs';
+import { rescheduling } from './moves.mjs';
+import { accounts } from './accounts.mjs';
+import { emailPattern, mailEnabled } from './mail.mjs';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
-import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
 import { createReadStream, existsSync, mkdirSync, statSync } from 'node:fs';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { startingPackage, extraLimit, galleryLimit, minimumMinutes } from './public/pricing.js';
 import { categories, seedProfiles, sampleReviews } from './catalog.mjs';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
+const demoEnabled = process.env.KADR_DEMO !== '0';
 const publicDir = resolve(root, 'public');
 const dataDir = resolve(process.env.KADR_DATA_DIR || resolve(root, 'data'));
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 const db = new DatabaseSync(resolve(dataDir, 'kadr.sqlite'));
 db.exec(`
+  PRAGMA busy_timeout = 5000;
   PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
   CREATE TABLE IF NOT EXISTS users (
@@ -33,7 +41,11 @@ db.exec(`
     slot_id TEXT NOT NULL REFERENCES slots(id), scope TEXT NOT NULL, status TEXT NOT NULL, quote INTEGER,
     data TEXT NOT NULL, created INTEGER NOT NULL
   );
-  CREATE UNIQUE INDEX IF NOT EXISTS active_slot ON orders(slot_id, scope) WHERE status <> 'cancelled';
+  CREATE TABLE IF NOT EXISTS order_updates (
+    order_id TEXT NOT NULL REFERENCES orders(id), recipient TEXT NOT NULL,
+    token TEXT NOT NULL, label TEXT NOT NULL, created INTEGER NOT NULL,
+    PRIMARY KEY (order_id, recipient)
+  );
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id), author TEXT NOT NULL REFERENCES users(id),
     body TEXT NOT NULL, created INTEGER NOT NULL
@@ -45,6 +57,11 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS reviews (
     order_id TEXT PRIMARY KEY REFERENCES orders(id), rating INTEGER NOT NULL, body TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS admin_actions (
+    id INTEGER PRIMARY KEY, actor TEXT NOT NULL REFERENCES users(id), profile_id TEXT NOT NULL REFERENCES profiles(id),
+    profile_name TEXT NOT NULL, action TEXT NOT NULL CHECK (action IN ('hide', 'restore')),
+    reason TEXT NOT NULL, created INTEGER NOT NULL
+  );
 `);
 
 const get = (sql, ...args) => db.prepare(sql).get(...args);
@@ -53,10 +70,90 @@ const run = (sql, ...args) => db.prepare(sql).run(...args);
 if (!all('PRAGMA table_info(slots)').some(column => column.name === 'archived')) {
   db.exec('ALTER TABLE slots ADD COLUMN archived INTEGER NOT NULL DEFAULT 0');
 }
+
+db.exec(`
+  CREATE INDEX IF NOT EXISTS slots_future ON slots(profile_id, start) WHERE archived = 0;
+  CREATE INDEX IF NOT EXISTS orders_profile ON orders(profile_id, created DESC);
+  CREATE INDEX IF NOT EXISTS messages_order ON messages(order_id);
+  CREATE INDEX IF NOT EXISTS photos_order ON photos(order_id, stage, owner);
+  CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires);
+`);
+
+function migrateHiddenProfiles() {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (!get("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'hidden_profiles'")) {
+      db.exec(`
+        CREATE TABLE hidden_profiles (
+          profile_id TEXT PRIMARY KEY REFERENCES profiles(id), reason TEXT NOT NULL
+        )
+      `);
+      // Import once, leaving any additional columns in the old table intact.
+      const columns = all('PRAGMA table_info(profile_moderation)').map(column => column.name);
+      if (columns.includes('profile_id')) {
+        const reason = columns.includes('reason') ? "COALESCE(m.reason, '')" : "''";
+        db.exec(`
+          INSERT OR IGNORE INTO hidden_profiles (profile_id, reason)
+          SELECT p.id, ${reason} FROM profile_moderation m JOIN profiles p ON p.id = m.profile_id
+        `);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+migrateHiddenProfiles();
+
 const photoUrl = id => '/api/photos/' + id;
 const day = 86_400_000;
 const sessionAge = 30 * day;
 const clockFormats = new Map();
+
+function transaction(action) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = action();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+// Upgrade the old index and the affected rows in one transaction. A pending
+// booking from 1.1 gets a grace period only once, even across restarts.
+transaction(() => {
+  if (!all('PRAGMA table_info(orders)').some(column => column.name === 'expires_at')) {
+    db.exec('ALTER TABLE orders ADD COLUMN expires_at INTEGER; DROP INDEX IF EXISTS active_slot;');
+    run(`UPDATE orders SET expires_at = min(?, (SELECT start FROM slots WHERE id = orders.slot_id))
+         WHERE status IN ('pending', 'quoted')`, Date.now() + day);
+  }
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS active_slot ON orders(slot_id, scope)
+      WHERE status NOT IN ('cancelled', 'expired');
+    CREATE INDEX IF NOT EXISTS orders_deadline ON orders(expires_at)
+      WHERE status IN ('pending', 'quoted');
+  `);
+  if (!all('PRAGMA table_info(photos)').some(column => column.name === 'released')) {
+    db.exec(`
+      ALTER TABLE photos ADD COLUMN released INTEGER NOT NULL DEFAULT 0;
+      UPDATE photos SET released = 1 WHERE stage = 'final'
+        AND order_id IN (SELECT id FROM orders WHERE status = 'completed');
+    `);
+  }
+});
+
+function expireHolds() {
+  const now = Date.now();
+  const due = "status IN ('pending', 'quoted') AND expires_at <= ?";
+  if (get('SELECT 1 FROM orders WHERE ' + due + ' LIMIT 1', now)) {
+    run("UPDATE orders SET status = 'expired' WHERE " + due, now);
+  }
+}
+expireHolds();
 
 function localTimestamp(local, timezone) {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(local)) throw fault(400, 'Укажите дату и время съёмки.');
@@ -83,9 +180,9 @@ function localTimestamp(local, timezone) {
 let demoDate;
 function refreshDemoSchedule() {
   const dateKey = new Date().toISOString().slice(0, 10);
-  if (dateKey === demoDate) return;
+  if (!demoEnabled || dateKey === demoDate) return;
   for (const [index, profile] of seedProfiles.entries()) {
-    run('INSERT OR IGNORE INTO profiles VALUES (?, NULL, ?, 1)', profile.id, JSON.stringify(profile));
+    run('INSERT OR IGNORE INTO profiles (id, owner, data, is_public) VALUES (?, NULL, ?, 1)', profile.id, JSON.stringify(profile));
     const today = new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeZone: profile.timezone }).format();
     for (let offset = 1 + index % 3; offset <= 28; offset += 2) {
       const date = new Date(Date.parse(today + 'T00:00:00Z') + offset * day).toISOString().slice(0, 10);
@@ -100,8 +197,6 @@ function refreshDemoSchedule() {
   }
   demoDate = dateKey;
 }
-refreshDemoSchedule();
-
 function fault(status, message) {
   return Object.assign(new Error(message), { status });
 }
@@ -120,12 +215,16 @@ function required(value, max, message) {
 const encode = value => JSON.stringify(value);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const random = () => randomBytes(32).toString('hex');
-function passwordRecord(password, salt = randomBytes(16).toString('hex')) {
-  return salt + ':' + scryptSync(password, salt, 64).toString('hex');
+const deriveKey = promisify(scrypt);
+async function passwordRecord(password, salt = randomBytes(16).toString('hex')) {
+  return salt + ':' + (await deriveKey(password, salt, 64)).toString('hex');
 }
-function goodPassword(password, record) {
+async function goodPassword(password, record) {
   if (!record || typeof password !== 'string' || password.length > 200) return false;
-  return timingSafeEqual(Buffer.from(passwordRecord(password, record.split(':')[0])), Buffer.from(record));
+  const actual = await passwordRecord(password, record.split(':')[0]);
+  const stored = Buffer.from(record);
+  const candidate = Buffer.from(actual);
+  return stored.length === candidate.length && timingSafeEqual(candidate, stored);
 }
 
 function cookie(req, res, name, value, maxAge) {
@@ -135,7 +234,7 @@ function cookie(req, res, name, value, maxAge) {
 function requestContext(req, res) {
   const cookies = Object.fromEntries((req.headers.cookie || '').split(';').map(part => part.trim().split(/=(.*)/s)));
   let group = cookies.kadr_demo;
-  if (!/^[a-f0-9]{64}$/.test(group || '')) {
+  if (demoEnabled && !/^[a-f0-9]{64}$/.test(group || '')) {
     group = random();
     cookie(req, res, 'kadr_demo', group, sessionAge / 1000);
   }
@@ -143,27 +242,34 @@ function requestContext(req, res) {
   const user = token ? get(
     'SELECT users.* FROM sessions JOIN users ON sessions.user_id = users.id WHERE token = ? AND expires > ?', token, Date.now(),
   ) : null;
-  return { req, res, user, group, token };
+  if (!demoEnabled && user?.demo_group) return { req, res, user: null, group, token };
+  return { req, res, user, group: user?.demo_group || group, token };
 }
-function signIn(ctx, user) {
+function signIn(ctx, user, secondStep = false) {
   if (ctx.token) run('DELETE FROM sessions WHERE token = ?', ctx.token);
   const token = random();
+  const maxAge = user.role === 'admin' ? day / 3 : sessionAge;
   run('DELETE FROM sessions WHERE expires <= ?', Date.now());
-  run('INSERT INTO sessions VALUES (?, ?, ?)', hash(token), user.id, Date.now() + sessionAge);
-  cookie(ctx.req, ctx.res, 'kadr_session', token, sessionAge / 1000);
+  run('INSERT INTO sessions (token, user_id, expires, second_step) VALUES (?, ?, ?, ?)',
+    hash(token), user.id, Date.now() + maxAge, Number(secondStep));
+  cookie(ctx.req, ctx.res, 'kadr_session', token, maxAge / 1000);
   return publicUser(user);
 }
 function publicUser(user) {
-  return user ? { id: user.id, name: user.name, role: user.role, demo: Boolean(user.demo_group) } : null;
+  if (!user) return null;
+  const result = { id: user.id, name: user.name, role: user.role, demo: Boolean(user.demo_group) };
+  if (!user.demo_group) Object.assign(result, { email: user.email, emailVerified: Boolean(user.email_verified) });
+  return result;
 }
 function authenticated(ctx, role) {
   if (!ctx.user) throw fault(401, 'Войдите в аккаунт, чтобы продолжить.');
   if (role && ctx.user.role !== role) throw fault(403, 'Это действие доступно в другой роли.');
   return ctx.user;
 }
-function emailAddress(value) {
-  const email = clean(value, 254).toLowerCase();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw fault(400, 'Укажите корректный адрес почты.');
+function emailAddress(value, legacyLogin = false) {
+  const email = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  const valid = legacyLogin ? /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) : emailPattern.test(email);
+  if (email.length > 254 || !valid) throw fault(400, 'Укажите корректный адрес почты.');
   return email;
 }
 
@@ -191,45 +297,65 @@ async function body(req, limit = 128 * 1024) {
 }
 
 function profileRecord(id, publicOnly = true) {
-  const row = get('SELECT * FROM profiles WHERE id = ? AND (is_public = 1 OR ? = 0)', id, Number(publicOnly));
-  if (!row) throw fault(404, 'Профиль фотографа не найден.');
-  return { ...JSON.parse(row.data), id: row.id, owner: row.owner, published: Boolean(row.is_public) };
+  const row = get(`
+    SELECT p.*, m.profile_id IS NOT NULL AS moderated
+    FROM profiles p LEFT JOIN hidden_profiles m ON m.profile_id = p.id
+    WHERE p.id = ? AND (? = 0 OR (p.is_public = 1 AND m.profile_id IS NULL))
+  `, id, Number(publicOnly));
+  if (!row || (publicOnly && !demoEnabled && row.owner === null)) throw fault(404, 'Профиль фотографа не найден.');
+  return {
+    ...JSON.parse(row.data), id: row.id, owner: row.owner,
+    published: Boolean(row.is_public), moderated: Boolean(row.moderated),
+  };
 }
 function availableSlots(id, scope) {
   return all(`
     SELECT id, city, local_time AS localTime, timezone, start, (end - start) / 60000 AS minutes
     FROM slots
     WHERE profile_id = ? AND archived = 0 AND start > ? AND NOT EXISTS (
-      SELECT 1 FROM orders WHERE orders.slot_id = slots.id AND orders.status <> 'cancelled' AND scope = ?
+      SELECT 1 FROM orders WHERE orders.slot_id = slots.id AND orders.status NOT IN ('cancelled', 'expired') AND scope = ?
     ) ORDER BY start
   `, id, Date.now(), scope);
 }
 function withPublicDetails(profile, group, detail = false) {
-  const { owner, published, ...safe } = profile;
-  const reviews = all(`
-    SELECT users.name, reviews.rating, reviews.body AS text FROM reviews
-    JOIN orders ON reviews.order_id = orders.id JOIN users ON orders.client = users.id
-    WHERE orders.profile_id = ? ORDER BY orders.created DESC
-  `, profile.id);
-  if (!safe.demo) {
-    safe.rating = reviews.length ? reviews.reduce((sum, review) => sum + review.rating, 0) / reviews.length : null;
-    safe.reviewCount = reviews.length;
+  const { owner, published, moderated, ...safe } = profile;
+  if (detail) {
+    safe.reviews = safe.demo ? sampleReviews : all(`
+      SELECT users.name, reviews.rating, reviews.body AS text FROM orders
+      JOIN reviews ON reviews.order_id = orders.id JOIN users ON orders.client = users.id
+      WHERE orders.profile_id = ? ORDER BY orders.created DESC
+    `, profile.id);
   }
-  const minDuration = Math.min(...safe.packages.map(item => item.duration));
+  if (!safe.demo) {
+    const stats = get(`
+      SELECT avg(r.rating) AS rating, count(*) AS reviewCount FROM orders o
+      JOIN reviews r ON r.order_id = o.id WHERE o.profile_id = ?
+    `, profile.id);
+    Object.assign(safe, stats);
+  }
+  // Preserve oversized legacy packages in the studio, but stop offering them for new bookings.
+  safe.packages = safe.packages.filter(item => item.photos <= galleryLimit);
+  if (!safe.packages.length) return null;
+  if (detail) safe.packages = safe.packages.map(item => ({ ...item, version: offerVersion(profile, item) }));
+  const minDuration = minimumMinutes(safe);
   const slots = availableSlots(profile.id, safe.demo ? group : '').filter(slot => slot.minutes >= minDuration && safe.cities.includes(slot.city));
   safe.next = slots[0] || null;
-  const firstSlots = new Map();
-  for (const slot of slots) {
-    const dayKey = slot.city + ' ' + slot.localTime.slice(0, 10);
-    if (!firstSlots.has(dayKey)) firstSlots.set(dayKey, slot);
-  }
-  safe.availability = [...firstSlots.values()];
-  safe.price = Math.min(...safe.packages.map(item => item.price));
-  if (detail) {
-    safe.reviews = safe.demo ? sampleReviews : reviews;
-    safe.slots = slots;
-  }
+  // Keep the first slot and later increases in capacity per city and day.
+  // A longer slot may fit a less expensive package.
+  const longest = new Map();
+  safe.availability = slots.filter(slot => {
+    const key = slot.city + ' ' + slot.localTime.slice(0, 10);
+    if ((longest.get(key) || 0) >= slot.minutes) return false;
+    longest.set(key, slot.minutes);
+    return true;
+  });
+  safe.price = startingPackage(safe, safe.next).price;
+  if (detail) safe.slots = slots;
   return safe;
+}
+
+function offerVersion(profile, item) {
+  return hash(encode([profile.id, profile.name, profile.terms, profile.types, item]));
 }
 
 function savedProfile(user, input) {
@@ -238,7 +364,8 @@ function savedProfile(user, input) {
   if (!cities.length || cities.length > 20 || !types.length || types.length > 20) {
     throw fault(400, 'Укажите от одного до 20 городов и видов съёмок.');
   }
-  const photoIds = Array.isArray(input.portfolio) ? [...new Set(input.portfolio)].slice(0, 12) : [];
+  const photoIds = Array.isArray(input.portfolio) ? [...new Set(input.portfolio)] : [];
+  if (photoIds.length > 12) throw fault(400, 'В портфолио можно добавить до 12 работ.');
   const portfolio = photoIds.map(id => {
     if (typeof id !== 'string' || !get("SELECT id FROM photos WHERE id = ? AND owner = ? AND stage = 'portfolio'", id, user.id)) {
       throw fault(400, 'В портфолио можно добавить свои загруженные работы.');
@@ -254,7 +381,7 @@ function savedProfile(user, input) {
         id: 'package-' + index,
         name: required(item.name, 80, 'Введите название пакета.'),
         price: integer(item.price, 1, 10_000_000),
-        photos: integer(item.photos, 1, 5000),
+        photos: integer(item.photos, 1, galleryLimit, 'В пакете должно быть от 1 до 250 готовых фото.'),
         duration: integer(item.duration, 15, 720),
         extra: integer(item.extra, 0, 10_000_000),
       };
@@ -271,20 +398,38 @@ function savedProfile(user, input) {
   localTimestamp('2030-01-15T12:00', profile.timezone);
   if (input.published && !portfolio.length) throw fault(400, 'Добавьте хотя бы одну работу перед публикацией.');
   run(`
-    INSERT INTO profiles VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data, is_public = excluded.is_public
+    INSERT INTO profiles (id, owner, data, is_public) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data, is_public = excluded.is_public
   `, profile.id, user.id, encode(profile), Number(Boolean(input.published)));
   return profileRecord(profile.id, false);
+}
+
+// Only the latest unread event per side is needed. A stale acknowledgement
+// must never clear a more recent event from another browser.
+function notifyOrder(id, recipient, label) {
+  run(`INSERT INTO order_updates(order_id,recipient,token,label,created) VALUES(?,?,?,?,?)
+    ON CONFLICT(order_id,recipient) DO UPDATE SET
+      token=excluded.token, label=excluded.label, created=excluded.created`,
+    id, recipient, randomUUID(), label, Date.now());
+}
+function updates(user) {
+  return all(`SELECT n.order_id AS id, n.token, n.label, n.created FROM order_updates n
+    JOIN orders o ON o.id=n.order_id JOIN profiles p ON p.id=o.profile_id
+    WHERE n.recipient=? AND (o.client=? OR p.owner=? OR
+      (p.owner IS NULL AND o.scope=? AND ?='photographer'))
+    ORDER BY n.created DESC`, user.role, user.id, user.id, user.demo_group, user.role);
 }
 
 function getOrder(ctx, id) {
   const user = authenticated(ctx);
   const order = get(`
-    SELECT orders.*, users.name AS client_name, profiles.owner, profiles.data AS profile_data FROM orders
+    SELECT orders.*, users.name AS client_name, users.demo_group AS client_group,
+      profiles.owner, profiles.data AS profile_data, slots.start AS slot_start
+    FROM orders JOIN slots ON orders.slot_id = slots.id
     JOIN users ON orders.client = users.id JOIN profiles ON orders.profile_id = profiles.id WHERE orders.id = ?
   `, id);
   const profile = order && JSON.parse(order.profile_data);
   const ownsProfile = order && (order.owner === user.id ||
-    (profile.demo && user.role === 'photographer' && user.demo_group && user.demo_group === order.scope));
+    (profile.demo && user.role === 'photographer' && user.demo_group && user.demo_group === order.scope && order.client_group === order.scope));
   if (!order || (order.client !== user.id && !ownsProfile)) throw fault(404, 'Заказ не найден.');
   return { order, profile, ownsProfile };
 }
@@ -293,81 +438,121 @@ function orderView(row) {
   const profile = JSON.parse(row.profile_data);
   return {
     ...data, id: row.id, profileId: row.profile_id, photographer: profile.name, client: row.client_name,
-    status: row.status, quote: row.quote, created: row.created,
+    status: row.status, quote: row.quote, created: row.created, start: row.slot_start,
+    expiresAt: ['pending', 'quoted'].includes(row.status) ? row.expires_at : null,
   };
 }
-function orderDetail(ctx, id) {
+const moves = rescheduling({ get, run, getOrder, availableSlots, orderDetail, notifyOrder, fault, randomUUID });
+function orderDetail(ctx, id, after = 0, knownGallery = null) {
   const { order, ownsProfile } = getOrder(ctx, id);
   const messages = all(`
     SELECT messages.id, users.name, messages.author, messages.body, messages.created
-    FROM messages JOIN users ON messages.author = users.id WHERE messages.order_id = ? ORDER BY messages.id
-  `, id).map(({ author, ...message }) => ({ ...message, mine: author === ctx.user.id }));
-  const gallery = all(`
-    SELECT id, stage, name, selected FROM photos WHERE order_id = ? AND (stage = 'proof' OR ? = 1) ORDER BY rowid
-  `, id, Number(order.status === 'completed' || ownsProfile)).map(photo => ({ ...photo, url: photoUrl(photo.id) }));
+    FROM messages JOIN users ON messages.author = users.id WHERE messages.order_id = ? AND messages.id > ? ORDER BY messages.id
+  `, id, after).map(({ author, ...message }) => ({ ...message, mine: author === ctx.user.id }));
+  const gallery = order.status === 'cancelled' && !ownsProfile ? [] : all(`
+    SELECT id, stage, name, selected, released FROM photos
+    WHERE order_id = ? AND (stage = 'proof' OR released = 1 OR ? = 1) ORDER BY rowid
+  `, id, Number(ownsProfile)).map(photo => ({ ...photo, url: photoUrl(photo.id) }));
+  const galleryVersion = hash(encode(gallery));
   return {
-    ...orderView(order), photographerSide: ownsProfile, messages, gallery,
+    notice: get('SELECT token FROM order_updates WHERE order_id=? AND recipient=?', id, ctx.user.role)?.token || null,
+    ...orderView(order), ...moves.details(order), photographerSide: ownsProfile, messages, galleryVersion,
+    gallery: galleryVersion === knownGallery ? undefined : gallery,
     review: get('SELECT rating, body FROM reviews WHERE order_id = ?', id) || null,
   };
 }
 
 function createOrder(ctx, input) {
+  expireHolds();
   const user = authenticated(ctx, 'client');
   const profile = profileRecord(required(input.profileId, 120, 'Выберите фотографа.'));
+  if (profile.demo && !user.demo_group) throw fault(403, 'Для пробной заявки войдите как демо-клиент.');
   if (user.demo_group && !profile.demo) throw fault(403, 'Для заказа у зарегистрированного фотографа войдите в свой аккаунт.');
   const item = profile.packages.find(candidate => candidate.id === input.packageId);
-  if (!item) throw fault(400, 'Выберите существующий пакет.');
+  if (!item || item.photos > galleryLimit || input.offerVersion !== offerVersion(profile, item)) {
+    throw fault(409, 'Пакет или условия изменились. Проверьте обновлённые условия и подтвердите заявку ещё раз.');
+  }
   const slot = get('SELECT * FROM slots WHERE id = ? AND profile_id = ? AND archived = 0 AND start > ?',
     clean(input.slotId, 120), profile.id, Date.now());
   if (!slot || slot.end - slot.start < item.duration * 60000 || !profile.cities.includes(slot.city)) {
     throw fault(409, 'Это время уже недоступно для выбранного пакета.');
   }
   const type = clean(input.type, 70);
-  if (!profile.types.includes(type)) throw fault(400, 'Выберите вид съёмки фотографа.');
-  const extra = integer(input.extra, 0, 200);
+  if (!profile.types.includes(type)) throw fault(409, 'Выберите вид съёмки фотографа.');
+  const extra = integer(input.extra, 0, extraLimit(item), 'С учётом доплат можно заказать до 250 готовых фото.');
   const total = item.price + extra * item.extra;
   if (input.expectedPrice !== total || input.expectedDuration !== item.duration || input.expectedPhotos !== item.photos) {
     throw fault(409, 'Пакет обновился. Проверьте стоимость и условия перед отправкой.');
   }
-  const scope = profile.demo ? (user.demo_group || ctx.group) : '';
-  const claimed = get("SELECT id FROM orders WHERE slot_id = ? AND scope = ? AND status <> 'cancelled'", slot.id, scope);
-  if (claimed) throw fault(409, 'Это время занято. Выберите другое свободное время.');
+  const scope = user.demo_group || '';
   const id = randomUUID();
   const data = {
-    city: slot.city, localTime: slot.local_time, timezone: slot.timezone, type, package: item,
+    city: slot.city, localTime: slot.local_time, timezone: slot.timezone, type, package: item, terms: profile.terms || '',
     location: clean(input.location, 300), notes: clean(input.notes, 2000),
     extra, total,
   };
-  run('INSERT INTO orders VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)',
-    id, user.id, profile.id, slot.id, scope, 'pending', encode(data), Date.now());
+  const now = Date.now();
+  if (slot.start <= now) throw fault(409, 'Съёмка уже началась. Выберите другое время.');
+  const result = run(`
+    INSERT INTO orders (id, client, profile_id, slot_id, scope, status, quote, data, created, expires_at)
+    VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?, ?, ?)
+    ON CONFLICT(slot_id, scope) WHERE status NOT IN ('cancelled', 'expired') DO NOTHING
+  `, id, user.id, profile.id, slot.id, scope, encode(data), now, Math.min(slot.start, now + day));
+  if (!result.changes) throw fault(409, 'Это время занято. Выберите другое свободное время.');
+  notifyOrder(id, 'photographer', 'Новая заявка');
   return orderDetail(ctx, id);
 }
 
+function promisedPhotos(order) {
+  const data = JSON.parse(order.data);
+  return data.package.photos + data.extra;
+}
+
+// Old versions could finish after just one photo. Keep those downloads and
+// reviews, and allow the remaining finals to be delivered without reopening.
+function canDeliver(order) {
+  if (order.status === 'confirmed') return true;
+  if (order.status !== 'completed') return false;
+  const { count } = get("SELECT count(*) AS count FROM photos WHERE order_id = ? AND stage = 'final' AND released = 1", order.id);
+  return count < promisedPhotos(order);
+}
+
 function transition(ctx, id, action, input) {
+  expireHolds();
   const { order, ownsProfile } = getOrder(ctx, id);
   const { status } = order;
+  if (status === 'expired' || (['pending', 'quoted'].includes(status) &&
+      Math.min(order.slot_start, order.expires_at) <= Date.now())) {
+    throw fault(409, 'Срок заявки истёк. Выберите новое время.');
+  }
   if (ownsProfile && action === 'confirm' && status === 'pending') {
     run("UPDATE orders SET status = 'confirmed' WHERE id = ?", id);
   } else if (ownsProfile && action === 'quote' && ['pending', 'quoted'].includes(status)) {
-    run("UPDATE orders SET status = 'quoted', quote = ? WHERE id = ?",
-      integer(input.quote, 1, 100_000_000, 'Укажите корректную стоимость в рублях.'), id);
+    const deadline = status === 'pending' ? Math.min(order.slot_start, Date.now() + day) : order.expires_at;
+    run("UPDATE orders SET status = 'quoted', quote = ?, expires_at = ? WHERE id = ?",
+      integer(input.quote, 1, 100_000_000, 'Укажите корректную стоимость в рублях.'), deadline, id);
   } else if (!ownsProfile && action === 'accept' && status === 'quoted') {
     if (input.quote !== order.quote) throw fault(409, 'Цена обновилась. Проверьте сумму в заказе.');
     run("UPDATE orders SET status = 'confirmed' WHERE id = ?", id);
   } else if (action === 'cancel' && ['pending', 'quoted', 'confirmed'].includes(status)) {
     run("UPDATE orders SET status = 'cancelled' WHERE id = ?", id);
-  } else if (ownsProfile && action === 'publish' && status === 'confirmed') {
-    if (!get("SELECT id FROM photos WHERE order_id = ? AND stage = 'final'", id)) {
-      throw fault(400, 'Загрузите хотя бы одну готовую фотографию.');
-    }
-    run("UPDATE orders SET status = 'completed' WHERE id = ?", id);
+  } else if (ownsProfile && action === 'publish' && canDeliver(order)) {
+    const result = run("UPDATE photos SET released = 1 WHERE order_id = ? AND stage = 'final' AND released = 0", id);
+    if (!result.changes) throw fault(400, 'Загрузите новые готовые фотографии для передачи.');
+    const { count } = get("SELECT count(*) AS count FROM photos WHERE order_id = ? AND stage = 'final'", id);
+    if (count >= promisedPhotos(order)) run("UPDATE orders SET status = 'completed' WHERE id = ?", id);
   } else {
     throw fault(409, 'Действие недоступно в текущем статусе.');
   }
+  notifyOrder(id, ownsProfile ? 'client' : 'photographer', {
+    confirm: 'Заказ подтверждён', quote: 'Новая цена', accept: 'Цена принята',
+    cancel: 'Заказ отменён', publish: 'Готовые фото переданы',
+  }[action]);
   return orderDetail(ctx, id);
 }
 
-function upload(user, input, stage, orderId = null) {
+function upload(user, input, stage, order = null) {
+  const orderId = order?.id ?? null;
   const source = clean(input.data, 8_100_000);
   const bytes = Buffer.from(source, 'base64');
   if (bytes.length > 6_000_000) throw fault(413, 'Размер одной фотографии — до 6 МБ.');
@@ -376,9 +561,22 @@ function upload(user, input, stage, orderId = null) {
   if (bytes.length > 24 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) mime = 'image/png';
   if (bytes.length > 16 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') mime = 'image/webp';
   if (!mime) throw fault(400, 'Загрузите фото в формате JPG, PNG или WebP.');
-  const limit = orderId ? 250 : 50;
-  const count = get('SELECT COUNT(*) AS count FROM photos WHERE owner = ? AND order_id IS ?', user.id, orderId).count;
-  if (count >= limit) throw fault(400, `Достигнут лимит загрузок (${limit}).`);
+  if (order) {
+    const limit = Math.max(galleryLimit, promisedPhotos(order));
+    const { count } = get('SELECT count(*) AS count FROM photos WHERE order_id = ? AND stage = ?', order.id, stage);
+    if (count >= limit) throw fault(400, `Достигнут лимит загрузок (${limit}).`);
+  } else {
+    // Limit temporary storage, not lifetime uploads. Never evict a saved work,
+    // including works in a hidden or unpublished profile.
+    const files = all("SELECT id FROM photos WHERE owner = ? AND order_id IS NULL AND stage = 'portfolio' ORDER BY rowid", user.id);
+    if (files.length >= 50) {
+      const row = get('SELECT data FROM profiles WHERE owner = ?', user.id);
+      const keep = new Set(row ? JSON.parse(row.data).portfolio : []);
+      const stale = files.find(file => !keep.has(photoUrl(file.id)));
+      if (!stale) throw fault(409, 'Сначала освободите место в портфолио.');
+      run('DELETE FROM photos WHERE id = ?', stale.id);
+    }
+  }
   const id = randomUUID();
   const name = clean(input.name, 120).replace(/[\\/\u0000-\u001f]/g, '') || 'Кадр';
   run('INSERT INTO photos (id, owner, order_id, stage, name, mime, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -391,46 +589,137 @@ function json(res, value, status = 200) {
   res.end(encode(value));
 }
 
+const normalizeSearch = value => String(value ?? '').toLocaleLowerCase('ru').replaceAll('ё', 'е');
+db.function('normalize_search', { deterministic: true }, normalizeSearch);
+const adminPageSize = 25;
+
+async function adminApi(ctx, path, query) {
+  const { req, res } = ctx;
+  const user = authenticated(ctx, 'admin');
+  if (req.method === 'GET') {
+    const page = integer(query.get('page') ?? 1, 1, 1_000_000, 'Проверьте номер страницы.');
+    const offset = (page - 1) * adminPageSize;
+    const search = normalizeSearch(clean(query.get('q'), 100));
+    const status = clean(query.get('status'), 30);
+    let rows;
+    if (path === '/api/admin/summary') {
+      const people = get(`SELECT count(*) FILTER(WHERE role='client') AS clients,
+        count(*) FILTER(WHERE role='photographer') AS photographers FROM users WHERE demo_group IS NULL`);
+      const orders = all(`SELECT o.status, count(*) AS count,
+        sum(coalesce(o.quote, json_extract(o.data,'$.total'))) AS amount
+        FROM orders o JOIN profiles p ON p.id=o.profile_id WHERE p.owner IS NOT NULL AND o.scope=''
+        GROUP BY o.status ORDER BY o.status`);
+      return json(res, { ...people, orders });
+    }
+    if (path === '/api/admin/profiles') {
+      rows = all(`
+        SELECT p.id, json_extract(p.data, '$.name') AS name, json_extract(p.data, '$.cities') AS cities,
+          p.is_public AS published, m.profile_id IS NOT NULL AS moderated, p.owner IS NULL AS demo
+        FROM profiles p LEFT JOIN hidden_profiles m ON m.profile_id = p.id
+        WHERE instr(normalize_search(json_extract(p.data, '$.name') || ' ' || coalesce(json_extract(p.data, '$.cities'), '') || ' ' || p.id), ?) > 0
+          AND (? = '' OR ? = CASE WHEN m.profile_id IS NOT NULL THEN 'hidden' WHEN p.is_public = 1 THEN 'published' ELSE 'draft' END)
+        ORDER BY p.rowid DESC LIMIT ? OFFSET ?
+      `, search, status, status, adminPageSize + 1, offset).map(row => ({ ...row, cities: JSON.parse(row.cities || '[]') }));
+    } else if (path === '/api/admin/orders') {
+      rows = all(`
+        SELECT o.id, o.status, json_extract(o.data, '$.type') AS type, s.local_time AS localTime,
+          s.city, coalesce(o.quote, json_extract(o.data, '$.total')) AS price,
+          json_extract(p.data, '$.name') AS photographer, p.owner IS NULL AS demo
+        FROM orders o JOIN profiles p ON p.id = o.profile_id JOIN slots s ON s.id = o.slot_id
+        WHERE instr(o.id, ?) > 0 AND (? = '' OR o.status = ?)
+        ORDER BY o.created DESC, o.id DESC LIMIT ? OFFSET ?
+      `, search.replace(/^#/, ''), status, status, adminPageSize + 1, offset);
+    } else if (path === '/api/admin/actions') {
+      rows = all(`
+        SELECT a.id, a.profile_id AS profileId, a.profile_name AS profile, a.action, a.reason, a.created, u.name AS actor,
+          u.email AS actorEmail
+        FROM admin_actions a JOIN users u ON u.id = a.actor
+        ORDER BY a.id DESC LIMIT ? OFFSET ?
+      `, adminPageSize + 1, offset);
+    }
+    if (rows) return json(res, { items: rows.slice(0, adminPageSize), hasNext: rows.length > adminPageSize });
+
+    const detail = path.match(/^\/api\/admin\/profiles\/([\w-]+)$/);
+    if (detail) {
+      const { id, name, cities, types, portfolio, about, published, moderated, demo } = profileRecord(detail[1], false);
+      const reason = moderated ? get('SELECT reason FROM hidden_profiles WHERE profile_id = ?', id)?.reason ?? '' : '';
+      return json(res, { id, name, cities, types, portfolio, about, published, moderated, demo, reason });
+    }
+  }
+  const moderation = path.match(/^\/api\/admin\/profiles\/([\w-]+)\/moderation$/);
+  if (req.method === 'PUT' && moderation) {
+    const input = await body(req, 4096);
+    if (typeof input.hidden !== 'boolean') throw fault(400, 'Выберите действие с профилем.');
+    const reason = input.hidden ? required(input.reason, 500, 'Укажите причину скрытия.') : clean(input.reason, 500);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const profile = profileRecord(moderation[1], false);
+      if (profile.moderated !== input.hidden) {
+        if (input.hidden) run('INSERT INTO hidden_profiles (profile_id, reason) VALUES (?, ?)', profile.id, reason);
+        else run('DELETE FROM hidden_profiles WHERE profile_id = ?', profile.id);
+        run('INSERT INTO admin_actions (actor, profile_id, profile_name, action, reason, created) VALUES (?, ?, ?, ?, ?, ?)',
+          user.id, profile.id, profile.name, input.hidden ? 'hide' : 'restore', reason, Date.now());
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    if (!input.hidden) scheduleIndex();
+    return json(res, { hidden: input.hidden });
+  }
+  throw fault(404, 'Страница не найдена.');
+}
+
+const accountApi = accounts({
+  db, get, run, transaction, body, json, fault, emailAddress, required, hash, random,
+  passwordRecord, goodPassword, signIn, publicUser, authenticated, cookie,
+});
+
+const index = visualIndex(db, demoEnabled);
+let preparation;
+function scheduleIndex() {
+  clearTimeout(preparation);
+  preparation = setTimeout(() => {
+    try { index.prepare(); }
+    catch { console.warn('Подготовка индекса отложена до следующего поиска.'); }
+  }, 1500);
+  preparation.unref();
+}
+
 async function api(ctx, path, query) {
   const { req, res, user, group } = ctx;
   const method = req.method;
-  if (method === 'GET' && path === '/api/session') return json(res, { user: publicUser(user) });
+  if (method === 'GET' || method === 'DELETE') expireHolds();
+  if (method === 'GET' && path === '/api/session') return json(res, { user: publicUser(user), demoEnabled, mailEnabled });
+  if (method === 'GET' && path === '/api/visual-index') return json(res, index.read(query.has('wait')));
   if (method === 'GET' && path === '/api/catalog') {
     refreshDemoSchedule();
-    const profiles = all('SELECT id FROM profiles WHERE is_public = 1 ORDER BY rowid').map(({ id }) =>
-      withPublicDetails(profileRecord(id), group));
+    const profiles = all(`
+      SELECT id, data FROM profiles WHERE is_public = 1 AND (? OR owner IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM hidden_profiles WHERE profile_id = profiles.id) ORDER BY owner IS NULL, rowid
+    `, Number(demoEnabled)).map(({ id, data }) =>
+      withPublicDetails({ ...JSON.parse(data), id }, group)).filter(Boolean);
     return json(res, { profiles, categories: [...new Set([...categories, ...profiles.flatMap(profile => profile.types)])] });
   }
   if (method === 'GET' && /^\/api\/profiles\/[\w-]+$/.test(path)) {
     refreshDemoSchedule();
-    return json(res, withPublicDetails(profileRecord(path.split('/').at(-1)), group, true));
+    const details = withPublicDetails(profileRecord(path.split('/').at(-1)), group, true);
+    if (!details) throw fault(404, 'У фотографа пока нет доступных пакетов.');
+    return json(res, details);
   }
-  if (method === 'POST' && path === '/api/auth/register') {
-    const input = await body(req);
-    const email = emailAddress(input.email);
-    const name = required(input.name, 90, 'Введите имя.');
-    if (get('SELECT id FROM users WHERE email = ?', email)) throw fault(409, 'Аккаунт с такой почтой уже существует.');
-    if (typeof input.password !== 'string' || input.password.length < 8 || input.password.length > 200) {
-      throw fault(400, 'Введите пароль от 8 до 200 символов.');
-    }
-    const role = input.role === 'photographer' ? 'photographer' : 'client';
-    const id = randomUUID();
-    run('INSERT INTO users VALUES (?, ?, ?, ?, ?, NULL)', id, name, email, passwordRecord(input.password), role);
-    return json(res, { user: signIn(ctx, { id, name, role }) }, 201);
+  if (method === 'POST' && (path === '/api/admin/login' || path === '/api/admin/confirm' ||
+      (path.startsWith('/api/auth/') && !['/api/auth/logout', '/api/auth/demo'].includes(path)))) {
+    return accountApi(ctx, path);
   }
-  if (method === 'POST' && path === '/api/auth/login') {
-    const input = await body(req);
-    const account = get('SELECT * FROM users WHERE email = ?', emailAddress(input.email));
-    if (!goodPassword(input.password, account?.password)) throw fault(401, 'Проверьте почту и пароль.');
-    return json(res, { user: signIn(ctx, account) });
-  }
-  if (method === 'POST' && path === '/api/auth/demo') {
+  if (path.startsWith('/api/admin/')) return adminApi(ctx, path, query);
+  if (demoEnabled && method === 'POST' && path === '/api/auth/demo') {
     const input = await body(req);
     const role = input.role === 'photographer' ? 'photographer' : 'client';
     let account = get('SELECT * FROM users WHERE demo_group = ? AND role = ?', group, role);
     if (!account) {
       const id = randomUUID();
-      run('INSERT INTO users VALUES (?, ?, NULL, NULL, ?, ?)', id,
+      run('INSERT INTO users (id, name, email, password, role, demo_group) VALUES (?, ?, NULL, NULL, ?, ?)', id,
         role === 'photographer' ? 'Демо-фотограф' : 'Демо-клиент', role, group);
       account = get('SELECT * FROM users WHERE id = ?', id);
     }
@@ -448,7 +737,7 @@ async function api(ctx, path, query) {
     const profile = row ? profileRecord(row.id, false) : null;
     const slots = profile ? all(`
       SELECT id, city, local_time AS localTime, timezone, start, (end - start) / 60000 AS minutes,
-      EXISTS(SELECT 1 FROM orders WHERE orders.slot_id = slots.id AND status <> 'cancelled') AS booked
+      EXISTS(SELECT 1 FROM orders WHERE orders.slot_id = slots.id AND status NOT IN ('cancelled', 'expired')) AS booked
       FROM slots WHERE profile_id = ? AND archived = 0 AND start > ? ORDER BY start
     `, profile.id, Date.now()) : [];
     return json(res, { profile, slots });
@@ -457,12 +746,15 @@ async function api(ctx, path, query) {
     authenticated(ctx, 'photographer');
     if (user.demo_group) throw fault(403, 'Для публикации профиля зарегистрируйтесь как фотограф.');
     const input = await body(req);
-    return json(res, savedProfile(user, input));
+    const saved = transaction(() => savedProfile(user, input));
+    if (saved.published) scheduleIndex();
+    return json(res, saved);
   }
   if (path === '/api/studio/portfolio' && method === 'POST') {
     authenticated(ctx, 'photographer');
     if (user.demo_group) throw fault(403, 'Для публикации профиля зарегистрируйтесь как фотограф.');
-    return json(res, upload(user, await body(req, 8_200_000), 'portfolio'), 201);
+    const input = await body(req, 8_200_000);
+    return json(res, transaction(() => upload(user, input, 'portfolio')), 201);
   }
   if (path === '/api/studio/slots' && method === 'POST') {
     authenticated(ctx, 'photographer');
@@ -474,15 +766,28 @@ async function api(ctx, path, query) {
     if (!profile.cities.includes(city)) throw fault(400, 'Выберите город из профиля.');
     const timezone = clean(input.timezone, 70) || profile.timezone;
     const local = clean(input.localTime, 16);
-    const start = localTimestamp(local, timezone);
-    const end = start + integer(input.minutes, 15, 720) * 60000;
-    if (start <= Date.now()) throw fault(400, 'Выберите время в будущем.');
-    if (get('SELECT id FROM slots WHERE profile_id = ? AND archived = 0 AND start < ? AND end > ?', profile.id, end, start)) {
-      throw fault(409, 'Это время пересекается с другим интервалом.');
-    }
-    run('INSERT INTO slots (id, profile_id, city, local_time, timezone, start, end) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      randomUUID(), profile.id, city, local, timezone, start, end);
-    return json(res, { ok: true }, 201);
+    localTimestamp(local, timezone);
+    const minimum = minimumMinutes(profile);
+    if (!Number.isFinite(minimum)) throw fault(400, 'Сначала исправьте количество кадров в пакете.');
+    const duration = integer(input.minutes, minimum, 720, `Интервал должен длиться от ${minimum} до 720 минут.`) * 60000;
+    const count = integer(input.count ?? 1, 1, 12, 'Укажите от 1 до 12 интервалов.');
+    const step = integer(input.step ?? 7, 1, 7);
+    if (![1,7].includes(step)) throw fault(400, 'Выберите ежедневное или еженедельное повторение.');
+    const base = Date.parse(local + ':00Z');
+    transaction(() => {
+      for (let i = 0; i < count; i++) {
+        const time = new Date(base + i * step * day).toISOString().slice(0, 16);
+        const start = localTimestamp(time, timezone);
+        const end = start + duration;
+        if (start <= Date.now()) throw fault(400, 'Выберите время в будущем.');
+        if (get('SELECT id FROM slots WHERE profile_id = ? AND archived = 0 AND start < ? AND end > ?', profile.id, end, start)) {
+          throw fault(409, 'Пересечение с другим интервалом ' + time.replace('T', ' ') + '. Время не добавлено.');
+        }
+        run('INSERT INTO slots (id, profile_id, city, local_time, timezone, start, end) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          randomUUID(), profile.id, city, time, timezone, start, end);
+      }
+    });
+    return json(res, { ok: true, count }, 201);
   }
   const slotPath = path.match(/^\/api\/studio\/slots\/([\w-]+)$/);
   if (slotPath && method === 'DELETE') {
@@ -491,41 +796,72 @@ async function api(ctx, path, query) {
     const result = run(`
       UPDATE slots SET archived = 1 WHERE id = ? AND archived = 0
       AND profile_id IN (SELECT id FROM profiles WHERE owner = ?)
-      AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.slot_id = slots.id AND status <> 'cancelled')
+      AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.slot_id = slots.id AND status NOT IN ('cancelled', 'expired'))
     `, slotPath[1], user.id);
     if (!result.changes) throw fault(409, 'Время уже связано с заказом.');
     return json(res, { ok: true });
   }
+  if (method === 'GET' && path === '/api/updates') return json(res, updates(authenticated(ctx)));
   if (method === 'GET' && path === '/api/orders') {
     authenticated(ctx);
     const orders = all(`
-      SELECT orders.*, users.name AS client_name, profiles.data AS profile_data
-      FROM orders JOIN users ON orders.client = users.id JOIN profiles ON orders.profile_id = profiles.id
-      WHERE orders.client = ? OR profiles.owner = ? OR (orders.scope = ? AND ? = 'photographer')
+      SELECT orders.*, users.name AS client_name, profiles.data AS profile_data, slots.start AS slot_start
+      FROM orders JOIN slots ON orders.slot_id = slots.id JOIN users ON orders.client = users.id JOIN profiles ON orders.profile_id = profiles.id
+      WHERE orders.client = ? OR profiles.owner = ? OR
+        (profiles.owner IS NULL AND orders.scope = users.demo_group AND orders.scope = ? AND ? = 'photographer')
       ORDER BY orders.created DESC
-    `, user.id, user.id, user.demo_group || '_', user.role);
+    `, user.id, user.id, user.demo_group, user.role);
     return json(res, orders.map(orderView));
   }
-  if (method === 'POST' && path === '/api/orders') return json(res, createOrder(ctx, await body(req)), 201);
+  if (method === 'POST' && path === '/api/orders') {
+    const input = await body(req);
+    return json(res, transaction(() => createOrder(ctx, input)), 201);
+  }
   const orderPath = path.match(/^\/api\/orders\/([\w-]+)(?:\/([\w-]+))?$/);
   if (orderPath) {
     const [, id, action] = orderPath;
-    if (method === 'GET' && !action) return json(res, orderDetail(ctx, id));
+    if (method === 'GET' && action === 'times') {
+      const { order } = getOrder(ctx, id);
+      return json(res, moves.choices(order));
+    }
+    if (method === 'GET' && !action) {
+      const after = integer(query.get('after') ?? 0, 0, Number.MAX_SAFE_INTEGER);
+      return json(res, orderDetail(ctx, id, after, query.get('gallery')));
+    }
     if (method === 'POST') {
       getOrder(ctx, id);
       const input = await body(req, action === 'photos' ? 8_200_000 : 128 * 1024);
       const { order, ownsProfile } = getOrder(ctx, id);
+      if (['propose', 'approve', 'decline'].includes(action)) {
+        return json(res, transaction(() => moves.change(ctx, id, action, input)));
+      }
       if (['confirm', 'quote', 'accept', 'cancel', 'publish'].includes(action)) {
-        return json(res, transition(ctx, id, action, input));
+        return json(res, transaction(() => transition(ctx, id, action, input)));
+      }
+      if (action === 'read') {
+        run('DELETE FROM order_updates WHERE order_id=? AND recipient=? AND token=?',
+          id, user.role, clean(input.token, 60));
+        return json(res, { ok: true });
       }
       if (action === 'messages') {
-        run('INSERT INTO messages (order_id, author, body, created) VALUES (?, ?, ?, ?)',
-          id, user.id, required(input.text, 2000, 'Введите сообщение.'), Date.now());
+        transaction(() => {
+          run('INSERT INTO messages (order_id, author, body, created) VALUES (?, ?, ?, ?)',
+            id, user.id, required(input.text, 2000, 'Введите сообщение.'), Date.now());
+          notifyOrder(id, ownsProfile ? 'client' : 'photographer', 'Новое сообщение');
+        });
         return json(res, orderDetail(ctx, id), 201);
       }
-      if (action === 'photos' && ownsProfile && order.status === 'confirmed') {
+      if (action === 'photos' && ownsProfile) {
         const stage = input.stage === 'final' ? 'final' : 'proof';
-        return json(res, upload(user, input, stage, id), 201);
+        return json(res, transaction(() => {
+          const current = getOrder(ctx, id).order;
+          if (current.status !== 'confirmed' && !(stage === 'final' && canDeliver(current))) {
+            throw fault(409, 'Загрузка в этом заказе закрыта.');
+          }
+          const file = upload(user, input, stage, current);
+          if (stage === 'proof') notifyOrder(id, 'client', 'Фото для отбора');
+          return file;
+        }), 201);
       }
       if (action === 'select' && !ownsProfile && order.status === 'confirmed') {
         const ids = Array.isArray(input.ids) ? [...new Set(input.ids)] : [];
@@ -533,21 +869,18 @@ async function api(ctx, path, query) {
         if (ids.length > orderData.package.photos + orderData.extra) throw fault(400, 'Превышено число кадров в заказе.');
         const allowed = new Set(all("SELECT id FROM photos WHERE order_id = ? AND stage = 'proof'", id).map(photo => photo.id));
         if (ids.some(photoId => !allowed.has(photoId))) throw fault(400, 'Выберите кадры из этой галереи.');
-        db.exec('BEGIN');
-        try {
+        transaction(() => {
           run("UPDATE photos SET selected = 0 WHERE order_id = ? AND stage = 'proof'", id);
+          notifyOrder(id, 'photographer', 'Выбор кадров обновлён');
           for (const photoId of ids) run('UPDATE photos SET selected = 1 WHERE id = ?', photoId);
-          db.exec('COMMIT');
-        } catch (error) {
-          db.exec('ROLLBACK');
-          throw error;
-        }
+        });
         return json(res, orderDetail(ctx, id));
       }
       if (action === 'review' && !ownsProfile && order.status === 'completed') {
         if (get('SELECT order_id FROM reviews WHERE order_id = ?', id)) throw fault(409, 'Вы уже оставили отзыв.');
-        run('INSERT INTO reviews VALUES (?, ?, ?)', id, integer(input.rating, 1, 5),
+        run('INSERT INTO reviews (order_id, rating, body) VALUES (?, ?, ?)', id, integer(input.rating, 1, 5),
           required(input.text, 1000, 'Напишите отзыв.'));
+        notifyOrder(id, 'photographer', 'Новый отзыв');
         return json(res, orderDetail(ctx, id));
       }
       throw fault(409, 'Действие недоступно в текущем статусе.');
@@ -555,21 +888,27 @@ async function api(ctx, path, query) {
   }
   const asset = path.match(/^\/api\/photos\/([\w-]+)$/);
   if (asset && method === 'GET') {
-    const photo = get('SELECT * FROM photos WHERE id = ?', asset[1]);
+    const photo = get('SELECT owner, order_id, stage, name, mime, released FROM photos WHERE id = ?', asset[1]);
     if (!photo) throw fault(404, 'Фотография не найдена.');
-    let isPublic = false;
     if (photo.stage === 'portfolio') {
-      const profile = get('SELECT data, is_public FROM profiles WHERE owner = ?', photo.owner);
-      isPublic = Boolean(profile?.is_public && JSON.parse(profile.data).portfolio.includes(path));
-      if (!isPublic && user?.id !== photo.owner) throw fault(404, 'Фотография не найдена.');
+      if (user?.id !== photo.owner) {
+        const profile = get(`
+          SELECT p.data FROM profiles p LEFT JOIN hidden_profiles m ON m.profile_id = p.id
+          WHERE p.owner = ? AND (? = 1 OR (p.is_public = 1 AND m.profile_id IS NULL))
+        `, photo.owner, Number(user?.role === 'admin'));
+        if (!profile || !JSON.parse(profile.data).portfolio.includes(path)) throw fault(404, 'Фотография не найдена.');
+      }
     } else {
       const { order, ownsProfile } = getOrder(ctx, photo.order_id);
-      if (photo.stage === 'final' && !ownsProfile && order.status !== 'completed') throw fault(404, 'Фотография не найдена.');
+      if (!ownsProfile && (order.status === 'cancelled' || (photo.stage === 'final' && !photo.released))) {
+        throw fault(404, 'Фотография не найдена.');
+      }
     }
-    const headers = { 'Content-Type': photo.mime, 'Content-Length': photo.data.length, 'Cache-Control': 'private, no-store' };
+    const { data } = get('SELECT data FROM photos WHERE id = ?', asset[1]);
+    const headers = { 'Content-Type': photo.mime, 'Content-Length': data.length, 'Cache-Control': 'private, no-store' };
     if (query.has('download')) headers['Content-Disposition'] = "attachment; filename*=UTF-8''" + encodeURIComponent(photo.name);
     res.writeHead(200, headers);
-    return res.end(photo.data);
+    return res.end(data);
   }
   throw fault(404, 'Страница не найдена.');
 }
@@ -578,17 +917,25 @@ const types = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8', '.webmanifest': 'application/manifest+json',
   '.webp': 'image/webp', '.png': 'image/png', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8',
+  '.cjs': 'text/javascript; charset=utf-8', '.bin': 'application/octet-stream',
+  '.zip': 'application/zip',
 };
-createServer(async (req, res) => {
+const server = createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'");
   try {
     const url = new URL(req.url, 'http://localhost');
     const path = decodeURIComponent(url.pathname);
     if (path.startsWith('/api/')) return await api(requestContext(req, res), path, url.searchParams);
     if (!['GET', 'HEAD'].includes(req.method)) throw fault(405, 'Метод недоступен.');
-    const file = resolve(publicDir, '.' + (path === '/' ? '/index.html' : path));
+    const adminPage = ['/admin', '/admin/', '/admin.html'].includes(path);
+    const file = resolve(publicDir, '.' + (adminPage ? '/admin.html' : path === '/' ? '/index.html' : path));
     if (!file.startsWith(publicDir + sep) || !existsSync(file) || !statSync(file).isFile()) throw fault(404, 'Страница не найдена.');
+    if (adminPage) res.setHeader('X-Robots-Tag', 'noindex');
+    if (/^\/rakurs-(source|[0-9.]+|releases)\.zip$/.test(path)) {
+      res.setHeader('Content-Disposition', 'attachment; filename="' + path.slice(1) + '"');
+    }
     res.writeHead(200, {
       'Content-Type': types[extname(file)] || 'application/octet-stream',
       'Cache-Control': /\.(woff2|webp|png)$/.test(file) ? 'public, max-age=86400' : 'no-cache',
@@ -599,4 +946,29 @@ createServer(async (req, res) => {
     if (!error.status) console.error(error);
     if (!res.headersSent) json(res, { error: error.status ? error.message : 'Не удалось выполнить действие. Попробуйте ещё раз.' }, error.status || 500);
   }
-}).listen(Number(process.env.PORT || 3000), '0.0.0.0');
+});
+
+if (process.argv[2] === '--create-admin') {
+  try {
+    const email = emailAddress(process.argv[3]);
+    const password = randomBytes(24).toString('base64url');
+    const result = run(`
+      INSERT INTO users (id, name, email, password, role)
+      VALUES (?, 'Администратор', ?, ?, 'admin') ON CONFLICT(email) DO NOTHING
+    `, randomUUID(), email, await passwordRecord(password));
+    if (!result.changes) throw fault(409, 'Эта почта уже используется. Укажите свободный адрес.');
+    console.log(`Администратор создан для ${email}. Сохраните пароль в менеджере паролей.\n${password}`);
+  } catch (error) {
+    console.error(error.status ? error.message : 'Не удалось создать администратора. Проверьте путь к базе и права доступа.');
+    process.exitCode = 1;
+  } finally {
+    db.close();
+  }
+} else {
+  if (!mailEnabled) console.warn('SMTP не настроен. Подтверждение почты и восстановление пароля отключены.');
+  refreshDemoSchedule();
+  scheduleIndex();
+  server.listen(Number(process.env.PORT || 3000), process.env.KADR_HOST || '0.0.0.0', () => {
+    console.log(`Ракурс запущен на порту ${server.address().port}`);
+  });
+}

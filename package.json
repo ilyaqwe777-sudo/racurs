@@ -1,8 +1,20 @@
 {
   "name": "rakurs",
-  "version": "1.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
-  "scripts": { "start": "node server.mjs" },
-  "engines": { "node": ">=24" }
+  "scripts": {
+    "backup": "node backup.mjs",
+    "start": "node server.mjs",
+    "mail:check": "node mail.mjs --check-mail",
+    "admin:create": "node server.mjs --create-admin",
+    "test": "node --test test/rakurs.test.mjs"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "nodemailer": "10.6.7",
+    "sharp": "0.34.5"
+  }
 }
