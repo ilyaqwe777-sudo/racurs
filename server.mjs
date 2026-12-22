@@ -4,6 +4,7 @@ import { accounts } from './accounts.mjs';
 import { emailPattern, mailEnabled } from './mail.mjs';
 import { createServer } from 'node:http';
 import { documents } from './legal.mjs';
+import { hasSpace } from './storage.mjs';
 import sharp from 'sharp';
 import { execFile } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
@@ -25,14 +26,26 @@ if (production && (!origin.startsWith('https://') || !isAbsolute(process.env.KAD
 }
 const demoEnabled = process.env.KADR_DEMO === '1' || (!production && process.env.KADR_DEMO !== '0');
 const publicDir = resolve(root, 'public');
+const demoImages = new Set(seedProfiles.flatMap(profile => profile.portfolio)
+  .map(url => resolve(publicDir, '.' + url).toLowerCase()));
 const legalPages = documents(publicDir);
 const dataDir = resolve(process.env.KADR_DATA_DIR || resolve(root, 'data'));
 if (production && !existsSync(dataDir)) throw new Error('Проверьте подключение постоянного диска.');
-if (process.env.KADR_REQUIRE_DB === '1' && !existsSync(resolve(dataDir, 'kadr.sqlite'))) {
-  throw new Error('Не найдена действующая база. Проверьте KADR_DATA_DIR.');
+const databasePath = resolve(dataDir, 'kadr.sqlite');
+const requireDb = process.env.KADR_REQUIRE_DB ?? (production ? '1' : '0');
+if (!['0','1'].includes(requireDb)) throw new Error('KADR_REQUIRE_DB должен быть 0 или 1.');
+if (requireDb === '1') {
+  if (!existsSync(databasePath) || !statSync(databasePath).isFile() || !statSync(databasePath).size) {
+    throw new Error('Не найдена действующая база. Проверьте KADR_DATA_DIR.');
+  }
+  const check = new DatabaseSync(databasePath, { readOnly:true });
+  try {
+    const tables = check.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name IN ('users','orders','photos')").get();
+    if (tables.n !== 3) throw new Error('Не найдены таблицы Ракурса. Проверьте KADR_DATA_DIR.');
+  } finally { check.close(); }
 }
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-const db = new DatabaseSync(resolve(dataDir, 'kadr.sqlite'));
+const db = new DatabaseSync(databasePath);
 db.exec(`
   PRAGMA busy_timeout = 5000;
   PRAGMA journal_mode = WAL;
@@ -317,7 +330,7 @@ function profileRecord(id, publicOnly = true) {
     FROM profiles p LEFT JOIN hidden_profiles m ON m.profile_id = p.id
     WHERE p.id = ? AND (? = 0 OR (p.is_public = 1 AND m.profile_id IS NULL))
   `, id, Number(publicOnly));
-  if (!row || (publicOnly && !demoEnabled && row.owner === null)) throw fault(404, 'Профиль фотографа не найден.');
+  if (!row || (!demoEnabled && row.owner === null)) throw fault(404, 'Профиль фотографа не найден.');
   return {
     ...JSON.parse(row.data), id: row.id, owner: row.owner,
     published: Boolean(row.is_public), moderated: Boolean(row.moderated),
@@ -567,7 +580,7 @@ function transition(ctx, id, action, input) {
 }
 
 let decoding = 0;
-async function validateImage(input) {
+async function validateImage(input, portfolio = false) {
   const source = typeof input.data === 'string' ? input.data : '';
   if (source.length > 8_000_000) throw fault(413, 'Размер одной фотографии — до 6 МБ.');
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(source)) throw fault(400, 'Некорректное изображение.');
@@ -584,14 +597,26 @@ async function validateImage(input) {
     const image = sharp(bytes, { limitInputPixels: 64_000_000, failOn: 'warning' });
     const meta = await image.metadata();
     if ('image/' + meta.format !== mime || meta.pages > 1) throw new Error();
+    if (portfolio) {
+      // Apply orientation before stripping EXIF, XMP and other metadata. Keep the original dimensions.
+      image.autoOrient();
+      if (meta.format === 'jpeg') image.jpeg({ quality:95, chromaSubsampling:'4:4:4' });
+      if (meta.format === 'webp') image.webp({ quality:95, effort:3 });
+      if (meta.format === 'png') image.png({ compressionLevel:7 });
+      const cleanBytes = await image.toBuffer();
+      if (cleanBytes.length > 6_000_000) throw fault(413, 'После обработки фото больше 6 МБ. Уменьшите разрешение.');
+      return { bytes:cleanBytes, mime };
+    }
     await image.resize(32, 32).png().toBuffer();
     return { bytes, mime };
-  } catch {
+  } catch (error) {
+    if (error.status === 413) throw error;
     throw fault(400, 'Нужна читаемая фотография до 64 Мп без анимации.');
   } finally { decoding--; }
 }
 
 function upload(user, input, { bytes, mime }, stage, order = null) {
+  if (!hasSpace(dataDir, bytes.length * 3)) throw fault(507, 'Недостаточно места для загрузки. Обратитесь в поддержку.');
   const orderId = order?.id ?? null;
   if (order) {
     const limit = Math.max(galleryLimit, promisedPhotos(order));
@@ -648,26 +673,27 @@ async function adminApi(ctx, path, query) {
         SELECT p.id, json_extract(p.data, '$.name') AS name, json_extract(p.data, '$.cities') AS cities,
           p.is_public AS published, m.profile_id IS NOT NULL AS moderated, p.owner IS NULL AS demo
         FROM profiles p LEFT JOIN hidden_profiles m ON m.profile_id = p.id
-        WHERE instr(normalize_search(json_extract(p.data, '$.name') || ' ' || coalesce(json_extract(p.data, '$.cities'), '') || ' ' || p.id), ?) > 0
+        WHERE (? OR p.owner IS NOT NULL) AND instr(normalize_search(json_extract(p.data, '$.name') || ' ' || coalesce(json_extract(p.data, '$.cities'), '') || ' ' || p.id), ?) > 0
           AND (? = '' OR ? = CASE WHEN m.profile_id IS NOT NULL THEN 'hidden' WHEN p.is_public = 1 THEN 'published' ELSE 'draft' END)
         ORDER BY p.rowid DESC LIMIT ? OFFSET ?
-      `, search, status, status, adminPageSize + 1, offset).map(row => ({ ...row, cities: JSON.parse(row.cities || '[]') }));
+      `, Number(demoEnabled), search, status, status, adminPageSize + 1, offset).map(row => ({ ...row, cities: JSON.parse(row.cities || '[]') }));
     } else if (path === '/api/admin/orders') {
       rows = all(`
         SELECT o.id, o.status, json_extract(o.data, '$.type') AS type, s.local_time AS localTime,
           s.city, coalesce(o.quote, json_extract(o.data, '$.total')) AS price,
           json_extract(p.data, '$.name') AS photographer, p.owner IS NULL AS demo
         FROM orders o JOIN profiles p ON p.id = o.profile_id JOIN slots s ON s.id = o.slot_id
-        WHERE instr(o.id, ?) > 0 AND (? = '' OR o.status = ?)
+        WHERE (? OR (p.owner IS NOT NULL AND o.scope='')) AND instr(o.id, ?) > 0 AND (? = '' OR o.status = ?)
         ORDER BY o.created DESC, o.id DESC LIMIT ? OFFSET ?
-      `, search.replace(/^#/, ''), status, status, adminPageSize + 1, offset);
+      `, Number(demoEnabled), search.replace(/^#/, ''), status, status, adminPageSize + 1, offset);
     } else if (path === '/api/admin/actions') {
       rows = all(`
         SELECT a.id, a.profile_id AS profileId, a.profile_name AS profile, a.action, a.reason, a.created, u.name AS actor,
           u.email AS actorEmail
         FROM admin_actions a JOIN users u ON u.id = a.actor
+        WHERE (? OR EXISTS(SELECT 1 FROM profiles p WHERE p.id=a.profile_id AND p.owner IS NOT NULL))
         ORDER BY a.id DESC LIMIT ? OFFSET ?
-      `, adminPageSize + 1, offset);
+      `, Number(demoEnabled), adminPageSize + 1, offset);
     }
     if (rows) return json(res, { items: rows.slice(0, adminPageSize), hasNext: rows.length > adminPageSize });
 
@@ -786,7 +812,7 @@ async function api(ctx, path, query) {
     authenticated(ctx, 'photographer');
     if (user.demo_group) throw fault(403, 'Для публикации профиля зарегистрируйтесь как фотограф.');
     const input = await body(req, 8_200_000);
-    const image = await validateImage(input);
+    const image = await validateImage(input, true);
     return json(res, transaction(() => upload(user, input, image, 'portfolio')), 201);
   }
   if (path === '/api/studio/slots' && method === 'POST') {
@@ -985,6 +1011,7 @@ const server = createServer(async (req, res) => {
     if (!['GET', 'HEAD'].includes(req.method)) throw fault(405, 'Метод недоступен.');
     const adminPage = ['/admin', '/admin/', '/admin.html'].includes(path);
     const file = resolve(publicDir, '.' + (adminPage ? '/admin.html' : path === '/' ? '/index.html' : path));
+    if (!demoEnabled && demoImages.has(file.toLowerCase())) throw fault(404, 'Фотография не найдена.');
     if (!file.startsWith(publicDir + sep) || !existsSync(file) || !statSync(file).isFile()) throw fault(404, 'Страница не найдена.');
     if (adminPage) res.setHeader('X-Robots-Tag', 'noindex');
     if (!Object.hasOwn(types, extname(file)) || /(^|[\\/])\./.test(path) || path.includes('\\')) throw fault(404, 'Страница не найдена.');

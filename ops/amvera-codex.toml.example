@@ -1,7 +1,7 @@
 # Copy this section to the user's Codex config, never paste a token here.
-[mcp_servers.amvera_racurs]
+[mcp_servers.amvera]
 url = "https://openmcp.amvera.ru/mcp"
 bearer_token_env_var = "AMVERA_MCP_TOKEN"
-enabled_tools = ["getProject", "getCommitHistory", "listFiles"]
+enabled_tools = ["getProject", "getCommitHistory", "listFiles", "listDomains", "getBuildLogs", "getRunLogs", "getEventLogs"]
 default_tools_approval_mode = "prompt"
 required = false

@@ -9,6 +9,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { filteredProfiles, card, profileView } from '../public/market.js';
 import { renderLegal } from '../legal.mjs';
+import sharp from 'sharp';
+import { hasSpace } from '../storage.mjs';
+import { existsSync } from 'node:fs';
 
 const cwd = fileURLToPath(new URL('../', import.meta.url));
 const photo = { name: 'Фото.png', data: readFileSync(join(cwd, 'public/icon-192.png'), 'base64') };
@@ -21,6 +24,8 @@ async function fixture(t, options = {}) {
     if (key.startsWith('SMTP_') || ['NODE_ENV','KADR_ORIGIN','KADR_BACKUP_DIR','KADR_BACKUP_DAYS','KADR_ADMIN_2FA', 'KADR_MAIL_REQUIRED', 'KADR_PROXY_HOPS'].includes(key)) delete env[key];
   }
   delete env.KADR_REQUIRE_DB;
+  delete env.AMVERA_MCP_TOKEN;
+  if (options.production) Object.assign(env, { NODE_ENV:'production', KADR_REQUIRE_DB:'0', KADR_ORIGIN:'https://ra.ru' });
   let child, url;
 
   async function stop() {
@@ -85,11 +90,62 @@ async function fixture(t, options = {}) {
     await api('/admin/login', { email, password });
     return api;
   }
-  await start();
+  await start(!options.production);
   return { start, stop, browser, sql, admin, dir, env, request: (path, options) => fetch(url + path, options) };
 }
 
 const registration = role => ({ name: role, email: role + '@example.test', password: 'test-password', role });
+test('Резерв свободного места для записи и резервирования', () => {
+  const space = { blocks: 5000, bsize: 1048576, bavail: 260 };
+  assert.equal(hasSpace('.', 9 * 1048576, space), true);
+  assert.equal(hasSpace('.', 11 * 1048576, space), false);
+});
+
+test('Первый production-запуск без демо, фото без EXIF и восстановление из копии', async t => {
+  const { browser, dir, env, start, stop, request } = await fixture(t,{production:true});
+  const owner = browser(), client = browser();
+  assert.equal((await request('/images/family.webp')).status,404);
+  assert.equal((await request('/images/photohero.webp')).status,200);
+  assert.deepEqual((await client('/catalog')).profiles,[]);
+  assert.deepEqual((await client('/visual-index')).vectors,{});
+  for (const [api,role] of [[owner,'photographer'],[client,'client']]) {
+    await api('/auth/register',registration(role),201);
+  }
+  const source = await sharp({create:{width:80,height:40,channels:3,background:'orange'}})
+    .withMetadata({orientation:6}).withExifMerge({IFD3:{GPSLatitudeRef:'N',GPSLatitude:'55/1 0/1 0/1'}}).jpeg().toBuffer();
+  assert.ok((await sharp(source).metadata()).exif);
+  const photo = await owner('/studio/portfolio',{name:'test.jpg',data:source.toString('base64')},201);
+  const path = photo.url.slice(4);
+  const saved = await owner(path);
+  const meta = await sharp(saved).metadata();
+  assert.deepEqual([meta.width,meta.height,meta.exif,meta.xmp],[40,80,undefined,undefined]);
+  const backupDir = join(dir,'copies');
+  execFileSync(process.execPath,['backup.mjs'],{cwd,env:{...env,KADR_BACKUP_DIR:backupDir}});
+  env.KADR_REQUIRE_DB='1';
+  await start(false);
+  assert.deepEqual(await owner(path),saved);
+  assert.equal((await client('/session')).user.role,'client');
+  env.KADR_DATA_DIR=join(backupDir,readdirSync(backupDir)[0]);
+  await start(false);
+  assert.deepEqual(await owner(path),saved);
+  assert.equal((await client('/session')).user.role,'client');
+  await stop();
+  env.KADR_DATA_DIR=mkdtempSync(join(dir,'empty-'));
+  const dbPath=join(env.KADR_DATA_DIR,'kadr.sqlite');
+  const launch=()=>execFileSync(process.execPath,['server.mjs'],{cwd,env,stdio:'pipe',timeout:4000});
+  assert.throws(launch,/Не найдена действующая база/);
+  assert.equal(existsSync(dbPath),false);
+  writeFileSync(dbPath,'');
+  assert.throws(launch,/Не найдена действующая база/);
+  const wrong=new DatabaseSync(dbPath);
+  wrong.exec('CREATE TABLE unrelated(id)');
+  wrong.close();
+  assert.throws(launch,/Не найдены таблицы/);
+  const invalidBackup=join(env.KADR_DATA_DIR,'backups');
+  assert.throws(()=>execFileSync(process.execPath,['backup.mjs'],{cwd,env,stdio:'pipe'}),/базу заказов/);
+  assert.deepEqual(readdirSync(invalidBackup),[]);
+  assert.ok(existsSync(dbPath));
+});
 test('Бесплатная модель и реквизиты ИП во всех документах', async t => {
   const {request} = await fixture(t);
   for (const page of ['contacts','privacy','terms','consent','photos']) {
@@ -276,7 +332,7 @@ test('Модерация и изоляция личной галереи при 
 });
 
 test('Демо и реальные заказы разделены, демо можно отключить на существующей базе', async t => {
-  const { buyer, booking, browser, start, profile } = await marketplace(t);
+  const { buyer, booking, browser, start, profile, admin } = await marketplace(t);
   const demo = browser();
   await demo('/auth/demo', { role: 'client' });
   await demo('/orders', booking, 403);
@@ -289,6 +345,10 @@ test('Демо и реальные заказы разделены, демо м�
   assert.deepEqual(await demo('/session'), { user: null, demoEnabled: false, mailEnabled: false });
   await demo('/auth/demo', { role: 'client' }, 404);
   await buyer('/profiles/anna', undefined, 404);
+  const moderator = await admin();
+  await moderator('/admin/profiles/anna',undefined,404);
+  assert.deepEqual((await moderator('/admin/profiles')).items.map(p=>p.id),[profile.id]);
+  assert.deepEqual((await moderator('/admin/orders')).items,[]);
   assert.deepEqual((await buyer('/catalog')).profiles.map(p => p.id), [profile.id]);
   await buyer('/orders', booking, 201);
 });

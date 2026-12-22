@@ -1,4 +1,6 @@
 import { DatabaseSync, backup } from 'node:sqlite';
+import { statSync } from 'node:fs';
+import { hasSpace } from './storage.mjs';
 import { mkdirSync, mkdtempSync, realpathSync, chmodSync, renameSync, existsSync, readdirSync, unlinkSync, rmdirSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,24 +23,36 @@ checkPath(realpathSync(folder));
 const today = new Date().toISOString().slice(0,10);
 const target = resolve(folder, 'auto-' + today + '.sqlite');
 if (daily && existsSync(target)) process.exit(0);
+const estimate = statSync(source).size + (existsSync(source+'-wal') ? statSync(source+'-wal').size : 0);
+if (!hasSpace(folder, Math.ceil(estimate * 1.2))) throw new Error('Недостаточно места для безопасного снимка.');
 const destination = mkdtempSync(resolve(folder, new Date().toISOString().replaceAll(':','-') + '-'));
 const pending = resolve(destination, 'incomplete.sqlite');
-const db = new DatabaseSync(source, { readOnly: true });
-try {
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='orders'").get()) throw new Error('Проверьте базу заказов.');
-  await backup(db, pending);
-} finally { db.close(); }
-chmodSync(pending, 0o600);
-const snapshot = new DatabaseSync(pending);
-try {
-  // Only the isolated copy is switched out of WAL, so it travels as a single file.
-  snapshot.exec('PRAGMA journal_mode=DELETE');
-  if (snapshot.prepare('PRAGMA quick_check').get().quick_check !== 'ok' || snapshot.prepare('PRAGMA foreign_key_check').get()) {
-    throw new Error('Проверка резервной копии не пройдена.');
-  }
-} finally { snapshot.close(); }
 const path = daily ? target : resolve(destination, 'kadr.sqlite');
-renameSync(pending, path);
+try {
+  const db = new DatabaseSync(source, { readOnly: true });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='orders'").get()) throw new Error('Проверьте базу заказов.');
+    await backup(db, pending);
+  } finally { db.close(); }
+  chmodSync(pending, 0o600);
+  const snapshot = new DatabaseSync(pending);
+  try {
+    snapshot.exec('PRAGMA journal_mode=DELETE');
+    if (snapshot.prepare('PRAGMA quick_check').get().quick_check !== 'ok' || snapshot.prepare('PRAGMA foreign_key_check').get()) {
+      throw new Error('Проверка резервной копии не пройдена.');
+    }
+  } finally { snapshot.close(); }
+  renameSync(pending, path);
+} catch (error) {
+  // Only partial output in this invocation's private mkdtemp directory.
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    try { unlinkSync(pending + suffix); } catch (e) {
+      if (e.code !== 'ENOENT') console.warn('Остался временный файл резервирования.');
+    }
+  }
+  try { rmdirSync(destination); } catch { console.warn('Проверьте каталог незавершённой копии.'); }
+  throw error;
+}
 if (daily) {
   rmdirSync(destination);
   const oldest = new Date(Date.parse(today) - (days - 1) * 86400000).toISOString().slice(0,10);
