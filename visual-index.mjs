@@ -66,10 +66,13 @@ export function visualIndex(db, demoEnabled) {
         }
         current = id;
         watchdog = setTimeout(failed, 30000);
-        worker.postMessage(row.data);
+        // SQLite returns an independent Uint8Array. Only transfer a complete backing store.
+        const bytes = row.data;
+        const transfer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength;
+        worker.postMessage(bytes, transfer ? [bytes.buffer] : []);
         return;
       }
-      if (worker) idle = setTimeout(stop, 15000);
+      if (worker) idle = setTimeout(stop, 1500);
     } catch { failed(); }
   }
 
@@ -96,5 +99,5 @@ export function visualIndex(db, demoEnabled) {
     }
     return { vectors, pending, skipped, unavailable };
   }
-  return { prepare, read };
+  return { prepare, read, stop };
 }

@@ -106,6 +106,8 @@ function renderCatalog() {
   grid.innerHTML = profiles.length ? profiles.map(profile => card(profile, state)).join('') :
     catalogError ? noContent('refresh-cw', 'Каталог сейчас недоступен', 'Проверьте интернет, чтобы увидеть фотографов и свободные даты.',
       '<button class="button button-outline" data-action="retry">Повторить</button>') :
+    !state.profiles.length ? noContent('camera', 'В каталоге пока нет фотографов', 'Здесь появятся первые опубликованные портфолио. Вы фотограф? Добавьте свои работы.',
+      '<a class="button button-outline" href="#studio">Кабинет фотографа</a>') :
       noContent('search', 'Фотографы не найдены', 'Попробуйте выбрать другой город, дату или вид съёмки.',
         '<button class="button button-outline" data-action="reset">Сбросить фильтры</button>');
 }
@@ -276,6 +278,7 @@ function authDialog(mode = 'login', role = 'client') {
       ${register ? field('Имя', '<input name="name" autocomplete="name" maxlength="90" required>') : ''}
       ${field('Электронная почта', '<input type="email" name="email" autocomplete="email" maxlength="254" required>')}
       ${field('Пароль', `<input type="password" name="password" autocomplete="${register ? 'new-password' : 'current-password'}" ${register ? 'minlength="8"' : ''} maxlength="200" required>`)}
+      ${register ? '<p class="form-hint">Регистрация бесплатна. <a href="/terms.html" target="_blank" rel="noopener">Условия сервиса</a> · <a href="/privacy.html" target="_blank" rel="noopener">Политика конфиденциальности</a></p>' : ''}
       ${register && state.mailEnabled ? '<p class="form-hint">Чтобы завершить регистрацию, понадобится код из письма.</p>' : ''}
       ${!register ? '<button class="text-button forgot-link" type="button" data-action="forgot">Забыли пароль?</button>' : ''}
       ${errorLine}

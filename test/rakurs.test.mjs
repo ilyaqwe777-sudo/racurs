@@ -2,12 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { filteredProfiles, card, profileView } from '../public/market.js';
+import { renderLegal } from '../legal.mjs';
 
 const cwd = fileURLToPath(new URL('../', import.meta.url));
 const photo = { name: 'Фото.png', data: readFileSync(join(cwd, 'public/icon-192.png'), 'base64') };
@@ -17,8 +18,9 @@ async function fixture(t, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'rakurs-test-'));
   const env = { ...process.env, KADR_DATA_DIR: dir, PORT: '0', KADR_HOST: '127.0.0.1' };
   for (const key of Object.keys(env)) {
-    if (key.startsWith('SMTP_') || ['KADR_ADMIN_2FA', 'KADR_MAIL_REQUIRED', 'KADR_PROXY_HOPS'].includes(key)) delete env[key];
+    if (key.startsWith('SMTP_') || ['NODE_ENV','KADR_ORIGIN','KADR_BACKUP_DIR','KADR_BACKUP_DAYS','KADR_ADMIN_2FA', 'KADR_MAIL_REQUIRED', 'KADR_PROXY_HOPS'].includes(key)) delete env[key];
   }
+  delete env.KADR_REQUIRE_DB;
   let child, url;
 
   async function stop() {
@@ -84,10 +86,90 @@ async function fixture(t, options = {}) {
     return api;
   }
   await start();
-  return { start, stop, browser, sql, admin, dir, env };
+  return { start, stop, browser, sql, admin, dir, env, request: (path, options) => fetch(url + path, options) };
 }
 
 const registration = role => ({ name: role, email: role + '@example.test', password: 'test-password', role });
+test('Бесплатная модель и реквизиты ИП во всех документах', async t => {
+  const {request} = await fixture(t);
+  for (const page of ['contacts','privacy','terms','consent','photos']) {
+    const response = await request('/' + page + '.html');
+    assert.equal(response.status,200);
+    const html = await response.text();
+    assert.match(html,/ИП .*ИНН .*ОГРНИП/);
+    assert.doesNotMatch(html,/{{/);
+    if (page === 'terms') assert.match(html,/Комиссия сервиса — 0%/);
+  }
+  assert.equal((await request('/owner.json')).status,404);
+  const output = renderLegal('{{draft}}{{fullName}}',{approved:true,fullName:'<ИП>'});
+  assert.match(output,/Проект документа/);
+  assert.match(output,/&lt;ИП&gt;/);
+});
+test('Ежедневная копия восстанавливается, повтор безопасен, ручные копии сохранены', async t => {
+  const { dir, env, browser } = await fixture(t);
+  await browser()('/auth/register', registration('client'), 201);
+  const daily = () => execFileSync(process.execPath, ['backup.mjs','--daily'], {
+    cwd, env:{ ...env, KADR_BACKUP_DAYS:'7' },
+  });
+  const folder = join(dir,'backups','rakurs-daily');
+  daily();
+  const [name] = readdirSync(folder);
+  writeFileSync(join(folder,'manual.sqlite'),'manual');
+  daily();
+  assert.deepEqual(readdirSync(folder).sort(),[name,'manual.sqlite']);
+  const copy = new DatabaseSync(join(folder,name),{readOnly:true});
+  try { assert.equal(copy.prepare('SELECT count(*) n FROM users WHERE role=?').get('client').n,1); }
+  finally { copy.close(); }
+});
+test('Проверка доступности, служебные файлы, заголовки и источник запросов', async t => {
+  const { request } = await fixture(t);
+  const health = await request('/health');
+  assert.deepEqual(await health.json(), { status: 'ok' });
+  assert.equal(health.headers.get('cache-control'), 'no-store');
+  assert.equal(health.headers.get('set-cookie'), null);
+  assert.equal(health.headers.get('x-frame-options'), 'DENY');
+  for (const path of ['/.env','/server.mjs','/data/kadr.sqlite','/.git/config','/package.json','/rakurs-source.zip']) {
+    assert.equal((await request(path)).status, 404);
+  }
+  const post = headers => request('/api/auth/logout', { method:'POST', headers, body:'{}' });
+  assert.equal((await post({origin:'https://other.example','content-type':'application/json'})).status, 403);
+  assert.equal((await post({'content-type':'application/jsonx'})).status, 415);
+  const session = await request('/api/session');
+  assert.match(session.headers.get('set-cookie'), /HttpOnly; SameSite=Lax/);
+});
+
+test('Повреждённые изображения не попадают в портфолио', async t => {
+  const { browser } = await fixture(t);
+  const owner = browser();
+  await owner('/auth/register', registration('photographer'), 201);
+  await owner('/studio/portfolio', { ...photo, data:photo.data.slice(0,80) }, 400);
+  await owner('/studio/portfolio', { ...photo, data:'A'.repeat(8000004) }, 413);
+  await owner('/studio/portfolio', photo, 201);
+});
+
+test('Рабочая конфигурация сохраняет базу, требует HTTPS и защищает cookie', async t => {
+  const { env, start, stop, request, dir } = await fixture(t);
+  await stop();
+  Object.assign(env, { NODE_ENV:'production', KADR_REQUIRE_DB:'1', KADR_ORIGIN:'https://ra.ru' });
+  const attempt = overrides => execFileSync(process.execPath,['server.mjs'],{
+    env:{ ...env, ...overrides }, cwd, stdio:'pipe', timeout:5000,
+  });
+  assert.throws(() => attempt({ KADR_DATA_DIR:join(dir,'missing') }), /постоянного диска/);
+  assert.throws(() => attempt({ KADR_ORIGIN:'http://ra.ru' }), /HTTPS/);
+  await start(false);
+  const result = await request('/api/auth/register',{
+    method:'POST', headers:{ 'content-type':'application/json', origin:'https://ra.ru' },
+    body:JSON.stringify(registration('client')),
+  });
+  assert.equal(result.status,201);
+  assert.match(result.headers.get('set-cookie'),/HttpOnly; SameSite=Lax; Secure/);
+  assert.match(result.headers.get('strict-transport-security'),/max-age/);
+  await start(false);
+  const cookie = result.headers.get('set-cookie').split(';')[0];
+  const session = await (await request('/api/session',{headers:{cookie}})).json();
+  assert.equal(session.user.role,'client');
+  assert.equal(session.demoEnabled,false);
+});
 async function marketplace(t) {
   const app = await fixture(t);
   const owner = app.browser(), buyer = app.browser();
@@ -113,6 +195,12 @@ async function marketplace(t) {
   };
   return { ...app, owner, buyer, profile, booking, image, form };
 }
+
+test('Некорректные адреса возвращают 400', async t => {
+  const { browser } = await fixture(t);
+  const request = browser();
+  for (const path of ['/%ZZ', '/%00']) await request(path, undefined, 400);
+});
 
 test('Цена и пакет для выбранного города и ближайшего интервала', async t => {
   const { profile, buyer, booking } = await marketplace(t);
@@ -268,10 +356,9 @@ test('Изменения пакета и условий требуют ново�
 
 test('Срок ожидания снимает бронь, повторное предложение цены не продлевает срок', async t => {
   const { buyer, owner, profile, booking, sql, start, admin } = await marketplace(t);
-  const begin = Date.now();
   const order = await buyer('/orders', booking, 201);
   const path = '/orders/' + order.id;
-  assert.ok(order.expiresAt >= begin + 86400000 && order.expiresAt <= Date.now() + 86400000);
+  assert.equal(order.expiresAt, order.created + 86400000);
   const quoted = await owner(path + '/quote', { quote: 6400 });
   assert.equal((await owner(path + '/quote', { quote: 6600 })).expiresAt, quoted.expiresAt);
   sql("UPDATE orders SET expires_at = 1 WHERE status = 'quoted'");

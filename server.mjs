@@ -3,19 +3,34 @@ import { rescheduling } from './moves.mjs';
 import { accounts } from './accounts.mjs';
 import { emailPattern, mailEnabled } from './mail.mjs';
 import { createServer } from 'node:http';
+import { documents } from './legal.mjs';
+import sharp from 'sharp';
+import { execFile } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { createReadStream, existsSync, mkdirSync, statSync } from 'node:fs';
-import { extname, resolve, sep } from 'node:path';
+import { extname, resolve, sep, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startingPackage, extraLimit, galleryLimit, minimumMinutes } from './public/pricing.js';
 import { categories, seedProfiles, sampleReviews } from './catalog.mjs';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
-const demoEnabled = process.env.KADR_DEMO !== '0';
+sharp.cache(false);
+sharp.concurrency(1);
+const production = process.env.NODE_ENV === 'production';
+const origin = process.env.KADR_ORIGIN ? new URL(process.env.KADR_ORIGIN).origin : '';
+if (production && (!origin.startsWith('https://') || !isAbsolute(process.env.KADR_DATA_DIR || ''))) {
+  throw new Error('В production укажите KADR_ORIGIN с HTTPS и абсолютный KADR_DATA_DIR.');
+}
+const demoEnabled = process.env.KADR_DEMO === '1' || (!production && process.env.KADR_DEMO !== '0');
 const publicDir = resolve(root, 'public');
+const legalPages = documents(publicDir);
 const dataDir = resolve(process.env.KADR_DATA_DIR || resolve(root, 'data'));
+if (production && !existsSync(dataDir)) throw new Error('Проверьте подключение постоянного диска.');
+if (process.env.KADR_REQUIRE_DB === '1' && !existsSync(resolve(dataDir, 'kadr.sqlite'))) {
+  throw new Error('Не найдена действующая база. Проверьте KADR_DATA_DIR.');
+}
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 const db = new DatabaseSync(resolve(dataDir, 'kadr.sqlite'));
 db.exec(`
@@ -228,7 +243,7 @@ async function goodPassword(password, record) {
 }
 
 function cookie(req, res, name, value, maxAge) {
-  const secure = req.socket.encrypted || req.headers['x-forwarded-proto']?.split(',')[0].trim() === 'https';
+  const secure = production || req.socket.encrypted || req.headers['x-forwarded-proto']?.split(',')[0].trim() === 'https';
   res.appendHeader('Set-Cookie', `${name}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`);
 }
 function requestContext(req, res) {
@@ -275,7 +290,7 @@ function emailAddress(value, legacyLogin = false) {
 
 async function body(req, limit = 128 * 1024) {
   if (req.headers['sec-fetch-site'] === 'cross-site') throw fault(403, 'Действие доступно на сайте «Ракурс».');
-  if (!req.headers['content-type']?.startsWith('application/json')) throw fault(415, 'Требуется JSON.');
+  if (!/^application\/json\s*(;|$)/i.test(req.headers['content-type'] || '')) throw fault(415, 'Требуется JSON.');
   if (Number(req.headers['content-length']) > limit) {
     req.resume();
     throw fault(413, 'Файл слишком большой.');
@@ -551,9 +566,11 @@ function transition(ctx, id, action, input) {
   return orderDetail(ctx, id);
 }
 
-function upload(user, input, stage, order = null) {
-  const orderId = order?.id ?? null;
-  const source = clean(input.data, 8_100_000);
+let decoding = 0;
+async function validateImage(input) {
+  const source = typeof input.data === 'string' ? input.data : '';
+  if (source.length > 8_000_000) throw fault(413, 'Размер одной фотографии — до 6 МБ.');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(source)) throw fault(400, 'Некорректное изображение.');
   const bytes = Buffer.from(source, 'base64');
   if (bytes.length > 6_000_000) throw fault(413, 'Размер одной фотографии — до 6 МБ.');
   let mime;
@@ -561,6 +578,21 @@ function upload(user, input, stage, order = null) {
   if (bytes.length > 24 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) mime = 'image/png';
   if (bytes.length > 16 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') mime = 'image/webp';
   if (!mime) throw fault(400, 'Загрузите фото в формате JPG, PNG или WebP.');
+  if (decoding >= 1) throw fault(429, 'Загрузка занята. Повторите через несколько секунд.');
+  decoding++;
+  try {
+    const image = sharp(bytes, { limitInputPixels: 64_000_000, failOn: 'warning' });
+    const meta = await image.metadata();
+    if ('image/' + meta.format !== mime || meta.pages > 1) throw new Error();
+    await image.resize(32, 32).png().toBuffer();
+    return { bytes, mime };
+  } catch {
+    throw fault(400, 'Нужна читаемая фотография до 64 Мп без анимации.');
+  } finally { decoding--; }
+}
+
+function upload(user, input, { bytes, mime }, stage, order = null) {
+  const orderId = order?.id ?? null;
   if (order) {
     const limit = Math.max(galleryLimit, promisedPhotos(order));
     const { count } = get('SELECT count(*) AS count FROM photos WHERE order_id = ? AND stage = ?', order.id, stage);
@@ -754,7 +786,8 @@ async function api(ctx, path, query) {
     authenticated(ctx, 'photographer');
     if (user.demo_group) throw fault(403, 'Для публикации профиля зарегистрируйтесь как фотограф.');
     const input = await body(req, 8_200_000);
-    return json(res, transaction(() => upload(user, input, 'portfolio')), 201);
+    const image = await validateImage(input);
+    return json(res, transaction(() => upload(user, input, image, 'portfolio')), 201);
   }
   if (path === '/api/studio/slots' && method === 'POST') {
     authenticated(ctx, 'photographer');
@@ -852,13 +885,14 @@ async function api(ctx, path, query) {
         return json(res, orderDetail(ctx, id), 201);
       }
       if (action === 'photos' && ownsProfile) {
+        const image = await validateImage(input);
         const stage = input.stage === 'final' ? 'final' : 'proof';
         return json(res, transaction(() => {
           const current = getOrder(ctx, id).order;
           if (current.status !== 'confirmed' && !(stage === 'final' && canDeliver(current))) {
             throw fault(409, 'Загрузка в этом заказе закрыта.');
           }
-          const file = upload(user, input, stage, current);
+          const file = upload(user, input, image, stage, current);
           if (stage === 'proof') notifyOrder(id, 'client', 'Фото для отбора');
           return file;
         }), 201);
@@ -918,38 +952,58 @@ const types = {
   '.json': 'application/json; charset=utf-8', '.webmanifest': 'application/manifest+json',
   '.webp': 'image/webp', '.png': 'image/png', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8',
   '.cjs': 'text/javascript; charset=utf-8', '.bin': 'application/octet-stream',
-  '.zip': 'application/zip',
 };
 const server = createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'same-origin');
-  res.setHeader('Content-Security-Policy', "default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'");
+  res.setHeader('Content-Security-Policy', "default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'");
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (production) res.setHeader('Strict-Transport-Security', 'max-age=86400');
   try {
     const url = new URL(req.url, 'http://localhost');
-    const path = decodeURIComponent(url.pathname);
-    if (path.startsWith('/api/')) return await api(requestContext(req, res), path, url.searchParams);
+    let path;
+    try { path = decodeURIComponent(url.pathname); }
+    catch { throw fault(400, 'Некорректный адрес.'); }
+    if (path.includes('\0')) throw fault(400, 'Некорректный адрес.');
+    if (path === '/health' && ['GET', 'HEAD'].includes(req.method)) {
+      try {
+        get('SELECT 1 FROM users LIMIT 1');
+        return json(res, { status: 'ok' });
+      } catch { return json(res, { status: 'unavailable' }, 503); }
+    }
+    if (path.startsWith('/api/')) {
+      if (!['GET','HEAD'].includes(req.method)) {
+        const expected = origin || 'http://' + req.headers.host;
+        if ((req.headers.origin !== undefined && req.headers.origin !== expected) ||
+            ['same-site','cross-site'].includes(req.headers['sec-fetch-site'])) {
+          throw fault(403, 'Действие доступно только на сайте.');
+        }
+      }
+      return await api(requestContext(req, res), path, url.searchParams);
+    }
     if (!['GET', 'HEAD'].includes(req.method)) throw fault(405, 'Метод недоступен.');
     const adminPage = ['/admin', '/admin/', '/admin.html'].includes(path);
     const file = resolve(publicDir, '.' + (adminPage ? '/admin.html' : path === '/' ? '/index.html' : path));
     if (!file.startsWith(publicDir + sep) || !existsSync(file) || !statSync(file).isFile()) throw fault(404, 'Страница не найдена.');
     if (adminPage) res.setHeader('X-Robots-Tag', 'noindex');
-    if (/^\/rakurs-(source|[0-9.]+|releases)\.zip$/.test(path)) {
-      res.setHeader('Content-Disposition', 'attachment; filename="' + path.slice(1) + '"');
-    }
+    if (!Object.hasOwn(types, extname(file)) || /(^|[\\/])\./.test(path) || path.includes('\\')) throw fault(404, 'Страница не найдена.');
     res.writeHead(200, {
       'Content-Type': types[extname(file)] || 'application/octet-stream',
       'Cache-Control': /\.(woff2|webp|png)$/.test(file) ? 'public, max-age=86400' : 'no-cache',
     });
     if (req.method === 'HEAD') return res.end();
-    createReadStream(file).pipe(res);
+    if (legalPages.has(file)) return res.end(legalPages.get(file));
+    createReadStream(file).on('error', () => res.destroy()).pipe(res);
   } catch (error) {
-    if (!error.status) console.error(error);
+    if (!error.status) console.error('Ошибка обработки HTTP-запроса', req.method);
     if (!res.headersSent) json(res, { error: error.status ? error.message : 'Не удалось выполнить действие. Попробуйте ещё раз.' }, error.status || 500);
   }
 });
 
 if (process.argv[2] === '--create-admin') {
   try {
+    if (production && !process.stdout.isTTY) throw fault(400, 'Для создания администратора откройте интерактивный терминал.');
     const email = emailAddress(process.argv[3]);
     const password = randomBytes(24).toString('base64url');
     const result = run(`
@@ -957,7 +1011,7 @@ if (process.argv[2] === '--create-admin') {
       VALUES (?, 'Администратор', ?, ?, 'admin') ON CONFLICT(email) DO NOTHING
     `, randomUUID(), email, await passwordRecord(password));
     if (!result.changes) throw fault(409, 'Эта почта уже используется. Укажите свободный адрес.');
-    console.log(`Администратор создан для ${email}. Сохраните пароль в менеджере паролей.\n${password}`);
+    console.log(`Администратор создан. Сохраните пароль в менеджере паролей.\n${password}`);
   } catch (error) {
     console.error(error.status ? error.message : 'Не удалось создать администратора. Проверьте путь к базе и права доступа.');
     process.exitCode = 1;
@@ -968,7 +1022,38 @@ if (process.argv[2] === '--create-admin') {
   if (!mailEnabled) console.warn('SMTP не настроен. Подтверждение почты и восстановление пароля отключены.');
   refreshDemoSchedule();
   scheduleIndex();
+  server.requestTimeout = 90000;
+  server.headersTimeout = 15000;
+  let stopping = false;
+  const days = Number(process.env.KADR_BACKUP_DAYS || 0);
+  if (!Number.isInteger(days) || days < 0 || days > 3650) throw new Error('Проверьте KADR_BACKUP_DAYS.');
+  let runningBackup;
+  function dailyBackup() {
+    if (stopping || runningBackup) return;
+    runningBackup = execFile(process.execPath, [resolve(root, 'backup.mjs'), '--daily'], { windowsHide:true }, (error, output) => {
+      runningBackup = null;
+      if (error) console.error('Ошибка ежедневной резервной копии. Проверьте диск и каталог.');
+      else if (output) console.log('Ежедневная копия проверена.');
+    });
+  }
+  const backupTimer = days ? setInterval(dailyBackup, 3600000) : null;
+  function shutdown() {
+    if (stopping) return;
+    stopping = true;
+    clearInterval(backupTimer);
+    const deadline = setTimeout(() => process.exit(1), 25000);
+    deadline.unref();
+    server.close(() => {
+      clearTimeout(preparation);
+      index.stop();
+      db.close();
+      clearTimeout(deadline);
+    });
+  }
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
   server.listen(Number(process.env.PORT || 3000), process.env.KADR_HOST || '0.0.0.0', () => {
+    if (days) dailyBackup();
     console.log(`Ракурс запущен на порту ${server.address().port}`);
   });
 }

@@ -30,6 +30,7 @@ export function footer() {
   return `<div class="wrap footer-inner">
     <div>${logo()}<p>Сервис поиска фотографов<br>и бронирования съёмок</p></div>
     <nav aria-label="Ссылки"><a href="#catalog">Найти фотографа</a><a href="#studio">Кабинет фотографа</a><button class="text-button" data-action="install">${icon('smartphone')} Установить приложение</button></nav>
+    <a href="/contacts.html">Контакты и документы</a>
     <span class="footer-location">${icon('map-pin')} Все города России</span>
   </div>`;
 }

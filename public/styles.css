@@ -188,6 +188,10 @@ button.chip:hover { border-color: #b7c8b7; background: var(--soft-green); }
 .chips.simple { margin: 12px 0 0; }
 .panel { background: var(--paper); border: 1px solid var(--line); border-radius: 17px; padding: 21px; min-width: 0; }
 .panel h2 { font-size: 1.52rem; margin-bottom: 14px; }
+main.wrap:has(> nav[aria-label="Документы"]) { max-width: 860px; padding-block: 24px; overflow-wrap: anywhere; }
+main.wrap:has(> nav[aria-label="Документы"]) > article { margin-block: 20px; line-height: 1.6; }
+main.wrap:has(> nav[aria-label="Документы"]) > article > * + * { margin-top: 1em; }
+nav[aria-label="Документы"] a { display: inline-block; padding-block: 7px; text-decoration: underline; }
 .booking-summary { position: sticky; top: 18px; }
 .booking-summary small { color: var(--muted); display: block; font-size: .83rem; }
 .booking-summary strong { display: block; font-size: 2rem; margin: 7px 0 13px; letter-spacing: -.055em; }

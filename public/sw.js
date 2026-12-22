@@ -1,4 +1,4 @@
-const shell = 'kadr-shell-v2-1';
+const shell = 'kadr-shell-v2-1-1b';
 const essentials = [
   '/', '/app.js', '/ui.js', '/market.js', '/reference.js', '/vision/features.js', '/pricing.js', '/schedule.js', '/security.js', '/studio.js', '/styles.css', '/icons.css',
   '/manifest.webmanifest', '/icon-192.png', '/icon-512.png',
