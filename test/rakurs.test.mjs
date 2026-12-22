@@ -25,6 +25,8 @@ async function fixture(t, options = {}) {
   }
   delete env.KADR_REQUIRE_DB;
   delete env.AMVERA_MCP_TOKEN;
+  delete env.KADR_BOOTSTRAP_EMAIL;
+  delete env.KADR_BOOTSTRAP_PASSWORD;
   delete env.AMVERA;
   if (options.production) Object.assign(env, { NODE_ENV:'production', KADR_REQUIRE_DB:'0', KADR_ORIGIN:'https://ra.ru' });
   let child, url;
@@ -994,4 +996,38 @@ test('При нехватке места резервирование завер
   assert.throws(()=>execFileSync(process.execPath,args,{env,cwd,stdio:'pipe'}),/Недостаточно места/);
   assert.deepEqual(readdirSync(join(dir,'backups')),[]);
   assert.ok(existsSync(join(dir,'kadr.sqlite')));
+});
+
+test('Первый администратор создаётся один раз, пароль не заменяется', async t => {
+  const { env, start, browser, sql, request } = await fixture(t, {production:true});
+  const password = 'example-test-password-213';
+  env.KADR_REQUIRE_DB = '1';
+  env.KADR_BOOTSTRAP_EMAIL = email.toUpperCase();
+  env.KADR_BOOTSTRAP_PASSWORD = password;
+  await start(false);
+  await browser()('/admin/login', {email,password});
+  assert.equal((await request('/health')).headers.get('x-rakurs-version'), '2.1.3');
+  env.KADR_BOOTSTRAP_PASSWORD = password + 'changed';
+  await start(false);
+  await browser()('/admin/login', {email,password:env.KADR_BOOTSTRAP_PASSWORD},401);
+  await browser()('/admin/login', {email,password});
+  sql("DELETE FROM sessions; DELETE FROM users WHERE role='admin'");
+  await start(false);
+  await browser()('/admin/login', {email,password:env.KADR_BOOTSTRAP_PASSWORD},401);
+});
+
+test('Запуск с неполными данными, коротким паролем или занятой почтой не выдаёт права', async t => {
+  const {env, start, browser} = await fixture(t, {production:true});
+  const client = registration('client');
+  await browser()('/auth/register',client,201);
+  env.KADR_BOOTSTRAP_EMAIL = email;
+  await start(false);
+  env.KADR_BOOTSTRAP_PASSWORD = 'short';
+  await start(false);
+  await browser()('/admin/login',{email,password:'short'},401);
+  env.KADR_BOOTSTRAP_EMAIL = client.email;
+  env.KADR_BOOTSTRAP_PASSWORD = 'example-other-test-password';
+  await start(false);
+  await browser()('/admin/login',{email:client.email,password:env.KADR_BOOTSTRAP_PASSWORD},401);
+  await browser()('/auth/login',client);
 });

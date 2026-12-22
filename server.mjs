@@ -1,3 +1,4 @@
+import manifest from './package.json' with { type: 'json' };
 import { visualIndex } from './visual-index.mjs';
 import { rescheduling } from './moves.mjs';
 import { accounts } from './accounts.mjs';
@@ -994,6 +995,7 @@ const server = createServer(async (req, res) => {
     if (path === '/health' && ['GET', 'HEAD'].includes(req.method)) {
       try {
         get('SELECT 1 FROM users LIMIT 1');
+        res.setHeader('X-Rakurs-Version', manifest.version);
         return json(res, { status: 'ok' });
       } catch { return json(res, { status: 'unavailable' }, 503); }
     }
@@ -1027,6 +1029,41 @@ const server = createServer(async (req, res) => {
   }
 });
 
+// Only the server startup path can consume these runtime secrets.
+async function bootstrapAdmin() {
+  const address = process.env.KADR_BOOTSTRAP_EMAIL;
+  const password = process.env.KADR_BOOTSTRAP_PASSWORD;
+  delete process.env.KADR_BOOTSTRAP_EMAIL;
+  delete process.env.KADR_BOOTSTRAP_PASSWORD;
+  if (address === undefined && password === undefined) return;
+  if (!production || !address || !password || password.length < 16 || password.length > 200 ||
+      password.trim() !== password || /[\r\n]/.test(password)) {
+    console.warn('Создание администратора пропущено. Проверьте production и обе переменные KADR_BOOTSTRAP.');
+    return;
+  }
+  let email;
+  try { email = emailAddress(address); }
+  catch {
+    console.warn('Создание администратора пропущено. Проверьте формат почты.');
+    return;
+  }
+  const record = await passwordRecord(password);
+  const result = transaction(() => {
+    db.exec('CREATE TABLE IF NOT EXISTS admin_bootstrap (id INTEGER PRIMARY KEY CHECK (id = 1))');
+    if (get('SELECT 1 FROM admin_bootstrap') || get("SELECT 1 FROM users WHERE role = 'admin'")) {
+      return 'Первичный администратор уже создан. Изменений нет.';
+    }
+    if (get('SELECT 1 FROM users WHERE email = ? COLLATE NOCASE', email)) {
+      return 'Адрес занят. Права и пароль не изменены.';
+    }
+    run("INSERT INTO users (id,name,email,password,role) VALUES (?, 'Администратор', ?, ?, 'admin')",
+        randomUUID(), email, record);
+    run('INSERT INTO admin_bootstrap (id) VALUES (1)');
+    return 'Первичный администратор создан. Удалите оба секрета KADR_BOOTSTRAP.';
+  });
+  console.log(result);
+}
+
 if (process.argv[2] === '--create-admin') {
   try {
     if (production && !process.stdout.isTTY) throw fault(400, 'Для создания администратора откройте интерактивный терминал.');
@@ -1045,6 +1082,7 @@ if (process.argv[2] === '--create-admin') {
     db.close();
   }
 } else {
+  await bootstrapAdmin();
   if (!mailEnabled) console.warn('SMTP не настроен. Подтверждение почты и восстановление пароля отключены.');
   refreshDemoSchedule();
   scheduleIndex();
