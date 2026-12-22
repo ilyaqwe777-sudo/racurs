@@ -2,9 +2,10 @@ import { DatabaseSync, backup } from 'node:sqlite';
 import { mkdirSync, mkdtempSync, realpathSync, chmodSync, renameSync, existsSync, readdirSync, unlinkSync, rmdirSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { dataDirectory } from './storage.mjs';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
-const dir = resolve(process.env.KADR_DATA_DIR || resolve(root, 'data'));
+const dir = dataDirectory();
 const source = resolve(dir, 'kadr.sqlite');
 if (!existsSync(source)) throw new Error('База не найдена. Проверьте KADR_DATA_DIR.');
 const daily = process.argv[2] === '--daily';

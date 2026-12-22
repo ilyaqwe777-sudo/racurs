@@ -10,7 +10,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { createReadStream, existsSync, mkdirSync, statSync } from 'node:fs';
-import { extname, resolve, sep, isAbsolute } from 'node:path';
+import { extname, resolve, sep } from 'node:path';
+import { dataDirectory } from './storage.mjs';
 import { fileURLToPath } from 'node:url';
 import { startingPackage, extraLimit, galleryLimit, minimumMinutes } from './public/pricing.js';
 import { categories, seedProfiles, sampleReviews } from './catalog.mjs';
@@ -20,19 +21,23 @@ sharp.cache(false);
 sharp.concurrency(1);
 const production = process.env.NODE_ENV === 'production';
 const origin = process.env.KADR_ORIGIN ? new URL(process.env.KADR_ORIGIN).origin : '';
-if (production && (!origin.startsWith('https://') || !isAbsolute(process.env.KADR_DATA_DIR || ''))) {
-  throw new Error('В production укажите KADR_ORIGIN с HTTPS и абсолютный KADR_DATA_DIR.');
+if (production && !origin.startsWith('https://')) {
+  throw new Error('В production укажите KADR_ORIGIN с HTTPS.');
 }
 const demoEnabled = process.env.KADR_DEMO === '1' || (!production && process.env.KADR_DEMO !== '0');
 const publicDir = resolve(root, 'public');
 const legalPages = documents(publicDir);
-const dataDir = resolve(process.env.KADR_DATA_DIR || resolve(root, 'data'));
-if (production && !existsSync(dataDir)) throw new Error('Проверьте подключение постоянного диска.');
-if (process.env.KADR_REQUIRE_DB === '1' && !existsSync(resolve(dataDir, 'kadr.sqlite'))) {
+const dataDir = dataDirectory();
+const dbPath = resolve(dataDir, 'kadr.sqlite');
+const requireVolume = production || process.env.AMVERA === '1';
+if (requireVolume && !statSync(dataDir, { throwIfNoEntry: false })?.isDirectory()) {
+  throw new Error('Проверьте подключение постоянного диска и каталог KADR_DATA_DIR.');
+}
+if (process.env.KADR_REQUIRE_DB === '1' && !existsSync(dbPath)) {
   throw new Error('Не найдена действующая база. Проверьте KADR_DATA_DIR.');
 }
-mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-const db = new DatabaseSync(resolve(dataDir, 'kadr.sqlite'));
+if (!requireVolume) mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+const db = new DatabaseSync(dbPath);
 db.exec(`
   PRAGMA busy_timeout = 5000;
   PRAGMA journal_mode = WAL;
@@ -1053,6 +1058,7 @@ if (process.argv[2] === '--create-admin') {
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);
   server.listen(Number(process.env.PORT || 3000), process.env.KADR_HOST || '0.0.0.0', () => {
+    if (process.env.AMVERA === '1') console.log('SQLite:', dbPath);
     if (days) dailyBackup();
     console.log(`Ракурс запущен на порту ${server.address().port}`);
   });

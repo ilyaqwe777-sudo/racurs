@@ -2,13 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { filteredProfiles, card, profileView } from '../public/market.js';
 import { renderLegal } from '../legal.mjs';
+import { dataDirectory } from '../storage.mjs';
 
 const cwd = fileURLToPath(new URL('../', import.meta.url));
 const photo = { name: 'Фото.png', data: readFileSync(join(cwd, 'public/icon-192.png'), 'base64') };
@@ -21,6 +22,7 @@ async function fixture(t, options = {}) {
     if (key.startsWith('SMTP_') || ['NODE_ENV','KADR_ORIGIN','KADR_BACKUP_DIR','KADR_BACKUP_DAYS','KADR_ADMIN_2FA', 'KADR_MAIL_REQUIRED', 'KADR_PROXY_HOPS'].includes(key)) delete env[key];
   }
   delete env.KADR_REQUIRE_DB;
+  delete env.AMVERA;
   let child, url;
 
   async function stop() {
@@ -85,7 +87,7 @@ async function fixture(t, options = {}) {
     await api('/admin/login', { email, password });
     return api;
   }
-  await start();
+  if (options.start !== false) await start();
   return { start, stop, browser, sql, admin, dir, env, request: (path, options) => fetch(url + path, options) };
 }
 
@@ -147,16 +149,41 @@ test('Повреждённые изображения не попадают в �
   await owner('/studio/portfolio', photo, 201);
 });
 
-test('Рабочая конфигурация сохраняет базу, требует HTTPS и защищает cookie', async t => {
-  const { env, start, stop, request, dir } = await fixture(t);
-  await stop();
+test('Amvera по умолчанию использует /data, локальный запуск сохраняет прежний путь', () => {
+  assert.equal(dataDirectory({ AMVERA:'1' }), resolve('/data'));
+  assert.equal(dataDirectory({ AMVERA:'1', NODE_ENV:'production' }), resolve('/data'));
+  assert.equal(dataDirectory({ AMVERA:'1', KADR_DATA_DIR:'/data/active' }), resolve('/data/active'));
+  assert.equal(dataDirectory({}), join(cwd,'data'));
+  assert.equal(dataDirectory({ AMVERA:'0', KADR_DATA_DIR:'local-db' }), resolve('local-db'));
+  assert.throws(() => dataDirectory({ NODE_ENV:'production' }), /KADR_DATA_DIR/);
+});
+
+test('На Amvera сервер и резервное копирование отвергают каталог вне тома', () => {
+  for (const dir of ['data', '/app/data', '/database', '/data/../app/data']) {
+    assert.throws(() => dataDirectory({ AMVERA:'1', KADR_DATA_DIR:dir }), /KADR_DATA_DIR/);
+  }
+  for (const script of ['server.mjs','backup.mjs']) {
+    assert.throws(() => execFileSync(process.execPath, [script], {
+      env: { ...process.env, AMVERA:'1', KADR_DATA_DIR:'/app/data', KADR_ORIGIN:'https://ra.ru' },
+      cwd, stdio:'pipe', timeout:5000,
+    }), /KADR_DATA_DIR/);
+  }
+});
+
+test('Рабочая конфигурация создаёт базу один раз, сохраняет сессию, требует HTTPS и защищает cookie', async t => {
+  const { env, start, request, dir } = await fixture(t, { start:false });
   Object.assign(env, { NODE_ENV:'production', KADR_REQUIRE_DB:'1', KADR_ORIGIN:'https://ra.ru' });
   const attempt = overrides => execFileSync(process.execPath,['server.mjs'],{
     env:{ ...env, ...overrides }, cwd, stdio:'pipe', timeout:5000,
   });
   assert.throws(() => attempt({ KADR_DATA_DIR:join(dir,'missing') }), /постоянного диска/);
+  assert.equal(existsSync(join(dir,'missing')), false);
   assert.throws(() => attempt({ KADR_ORIGIN:'http://ra.ru' }), /HTTPS/);
+  assert.throws(() => attempt({}), /Не найдена действующая база/);
+  assert.equal(existsSync(join(dir,'kadr.sqlite')), false);
+  env.KADR_REQUIRE_DB = '0';
   await start(false);
+  assert.equal(existsSync(join(dir,'kadr.sqlite')), true);
   const result = await request('/api/auth/register',{
     method:'POST', headers:{ 'content-type':'application/json', origin:'https://ra.ru' },
     body:JSON.stringify(registration('client')),
@@ -164,6 +191,7 @@ test('Рабочая конфигурация сохраняет базу, тр�
   assert.equal(result.status,201);
   assert.match(result.headers.get('set-cookie'),/HttpOnly; SameSite=Lax; Secure/);
   assert.match(result.headers.get('strict-transport-security'),/max-age/);
+  env.KADR_REQUIRE_DB = '1';
   await start(false);
   const cookie = result.headers.get('set-cookie').split(';')[0];
   const session = await (await request('/api/session',{headers:{cookie}})).json();
