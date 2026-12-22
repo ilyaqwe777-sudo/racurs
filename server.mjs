@@ -4,14 +4,14 @@ import { accounts } from './accounts.mjs';
 import { emailPattern, mailEnabled } from './mail.mjs';
 import { createServer } from 'node:http';
 import { documents } from './legal.mjs';
-import { hasSpace } from './storage.mjs';
+import { hasSpace, storagePath, hasApplicationTables } from './storage.mjs';
 import sharp from 'sharp';
 import { execFile } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
-import { createReadStream, existsSync, mkdirSync, statSync } from 'node:fs';
-import { extname, resolve, sep, isAbsolute } from 'node:path';
+import { createReadStream, existsSync, statSync } from 'node:fs';
+import { dirname, extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startingPackage, extraLimit, galleryLimit, minimumMinutes } from './public/pricing.js';
 import { categories, seedProfiles, sampleReviews } from './catalog.mjs';
@@ -21,18 +21,18 @@ sharp.cache(false);
 sharp.concurrency(1);
 const production = process.env.NODE_ENV === 'production';
 const origin = process.env.KADR_ORIGIN ? new URL(process.env.KADR_ORIGIN).origin : '';
-if (production && (!origin.startsWith('https://') || !isAbsolute(process.env.KADR_DATA_DIR || ''))) {
-  throw new Error('В production укажите KADR_ORIGIN с HTTPS и абсолютный KADR_DATA_DIR.');
+const amvera = process.env.AMVERA === '1';
+if (production && !origin.startsWith('https://')) {
+  throw new Error('В production укажите KADR_ORIGIN с HTTPS.');
 }
-const demoEnabled = process.env.KADR_DEMO === '1' || (!production && process.env.KADR_DEMO !== '0');
+const demoEnabled = !amvera && (process.env.KADR_DEMO === '1' || (!production && process.env.KADR_DEMO !== '0'));
 const publicDir = resolve(root, 'public');
 const demoImages = new Set(seedProfiles.flatMap(profile => profile.portfolio)
   .map(url => resolve(publicDir, '.' + url).toLowerCase()));
 const legalPages = documents(publicDir);
-const dataDir = resolve(process.env.KADR_DATA_DIR || resolve(root, 'data'));
-if (production && !existsSync(dataDir)) throw new Error('Проверьте подключение постоянного диска.');
-const databasePath = resolve(dataDir, 'kadr.sqlite');
-const requireDb = process.env.KADR_REQUIRE_DB ?? (production ? '1' : '0');
+const databasePath = storagePath(process.env, true);
+const dataDir = dirname(databasePath);
+const requireDb = process.env.KADR_REQUIRE_DB ?? (production || amvera ? '1' : '0');
 if (!['0','1'].includes(requireDb)) throw new Error('KADR_REQUIRE_DB должен быть 0 или 1.');
 if (requireDb === '1') {
   if (!existsSync(databasePath) || !statSync(databasePath).isFile() || !statSync(databasePath).size) {
@@ -40,12 +40,11 @@ if (requireDb === '1') {
   }
   const check = new DatabaseSync(databasePath, { readOnly:true });
   try {
-    const tables = check.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name IN ('users','orders','photos')").get();
-    if (tables.n !== 3) throw new Error('Не найдены таблицы Ракурса. Проверьте KADR_DATA_DIR.');
+    if (!hasApplicationTables(check)) throw new Error('Не найдены таблицы Ракурса. Проверьте KADR_DATA_DIR.');
   } finally { check.close(); }
 }
-mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 const db = new DatabaseSync(databasePath);
+if (amvera && !process.argv.includes('--create-admin')) console.log('SQLite:', JSON.stringify(databasePath));
 db.exec(`
   PRAGMA busy_timeout = 5000;
   PRAGMA journal_mode = WAL;

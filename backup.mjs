@@ -1,13 +1,13 @@
 import { DatabaseSync, backup } from 'node:sqlite';
 import { statSync } from 'node:fs';
-import { hasSpace } from './storage.mjs';
+import { hasSpace, storagePath, hasApplicationTables } from './storage.mjs';
 import { mkdirSync, mkdtempSync, realpathSync, chmodSync, renameSync, existsSync, readdirSync, unlinkSync, rmdirSync } from 'node:fs';
-import { resolve, sep } from 'node:path';
+import { dirname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
-const dir = resolve(process.env.KADR_DATA_DIR || resolve(root, 'data'));
-const source = resolve(dir, 'kadr.sqlite');
+const source = storagePath();
+const dir = dirname(source);
 if (!existsSync(source)) throw new Error('База не найдена. Проверьте KADR_DATA_DIR.');
 const daily = process.argv[2] === '--daily';
 const days = Number(process.env.KADR_BACKUP_DAYS);
@@ -31,7 +31,7 @@ const path = daily ? target : resolve(destination, 'kadr.sqlite');
 try {
   const db = new DatabaseSync(source, { readOnly: true });
   try {
-    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='orders'").get()) throw new Error('Проверьте базу заказов.');
+    if (!hasApplicationTables(db)) throw new Error('Проверьте базу заказов.');
     await backup(db, pending);
   } finally { db.close(); }
   chmodSync(pending, 0o600);

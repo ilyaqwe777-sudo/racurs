@@ -4,14 +4,14 @@ import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { filteredProfiles, card, profileView } from '../public/market.js';
 import { renderLegal } from '../legal.mjs';
 import sharp from 'sharp';
-import { hasSpace } from '../storage.mjs';
-import { existsSync } from 'node:fs';
+import { hasSpace, dataDirectory } from '../storage.mjs';
+import { existsSync, cpSync, mkdirSync, symlinkSync } from 'node:fs';
 
 const cwd = fileURLToPath(new URL('../', import.meta.url));
 const photo = { name: 'Фото.png', data: readFileSync(join(cwd, 'public/icon-192.png'), 'base64') };
@@ -25,6 +25,7 @@ async function fixture(t, options = {}) {
   }
   delete env.KADR_REQUIRE_DB;
   delete env.AMVERA_MCP_TOKEN;
+  delete env.AMVERA;
   if (options.production) Object.assign(env, { NODE_ENV:'production', KADR_REQUIRE_DB:'0', KADR_ORIGIN:'https://ra.ru' });
   let child, url;
 
@@ -40,7 +41,7 @@ async function fixture(t, options = {}) {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  async function start(demo = true, mail = options.mail, twoStep = options.twoStep) {
+  async function start(demo = true, mail = options.mail, twoStep = options.twoStep, appRoot = cwd) {
     await stop();
     const smtp = mail ? {
       SMTP_HOST: 'mail.example.test', SMTP_FROM: 'sender@example.test', SMTP_USER: 'test', SMTP_PASS: 'fake',
@@ -48,7 +49,7 @@ async function fixture(t, options = {}) {
     } : {};
     const args = mail ? ['--import', './test/mock-mail.mjs', 'server.mjs'] : ['server.mjs'];
     child = spawn(process.execPath, args, {
-      env: { ...env, ...smtp, KADR_DEMO: demo ? '1' : '0' }, cwd, stdio: ['ignore', 'pipe', 'inherit'],
+      env: { ...env, ...smtp, KADR_DEMO: demo ? '1' : '0' }, cwd:appRoot, stdio: ['ignore', 'pipe', 'inherit'],
     });
     let log = '';
     for await (const chunk of child.stdout.iterator({ destroyOnReturn: false })) {
@@ -95,6 +96,27 @@ async function fixture(t, options = {}) {
 }
 
 const registration = role => ({ name: role, email: role + '@example.test', password: 'test-password', role });
+test('Amvera по умолчанию использует /data, локальный запуск сохраняет прежний путь', () => {
+  assert.equal(dataDirectory({ AMVERA:'1' }), resolve('/data'));
+  assert.equal(dataDirectory({ AMVERA:'1', NODE_ENV:'production' }), resolve('/data'));
+  assert.equal(dataDirectory({ AMVERA:'1', KADR_DATA_DIR:'/data/active' }), resolve('/data/active'));
+  assert.equal(dataDirectory({}), join(cwd,'data'));
+  assert.equal(dataDirectory({ AMVERA:'0', KADR_DATA_DIR:'local-db' }), resolve('local-db'));
+  assert.throws(() => dataDirectory({ NODE_ENV:'production' }), /KADR_DATA_DIR/);
+});
+
+test('На Amvera сервер и резервное копирование отвергают каталог вне тома', () => {
+  for (const dir of ['data', '/app/data', '/database', '/data/../app/data']) {
+    assert.throws(() => dataDirectory({ AMVERA:'1', KADR_DATA_DIR:dir }), /KADR_DATA_DIR/);
+  }
+  for (const script of ['server.mjs','backup.mjs']) {
+    assert.throws(() => execFileSync(process.execPath, [script], {
+      env: { ...process.env, AMVERA:'1', KADR_DATA_DIR:'/app/data', KADR_ORIGIN:'https://ra.ru' },
+      cwd, stdio:'pipe', timeout:5000,
+    }), /KADR_DATA_DIR/);
+  }
+});
+
 test('Резерв свободного места для записи и резервирования', () => {
   const space = { blocks: 5000, bsize: 1048576, bavail: 260 };
   assert.equal(hasSpace('.', 9 * 1048576, space), true);
@@ -138,7 +160,7 @@ test('Первый production-запуск без демо, фото без EXIF
   writeFileSync(dbPath,'');
   assert.throws(launch,/Не найдена действующая база/);
   const wrong=new DatabaseSync(dbPath);
-  wrong.exec('CREATE TABLE unrelated(id)');
+  wrong.exec('CREATE TABLE orders(id)');
   wrong.close();
   assert.throws(launch,/Не найдены таблицы/);
   const invalidBackup=join(env.KADR_DATA_DIR,'backups');
@@ -226,8 +248,8 @@ test('Рабочая конфигурация сохраняет базу, тр�
   assert.equal(session.user.role,'client');
   assert.equal(session.demoEnabled,false);
 });
-async function marketplace(t) {
-  const app = await fixture(t);
+async function marketplace(t, options) {
+  const app = await fixture(t, options);
   const owner = app.browser(), buyer = app.browser();
   await owner('/auth/register', registration('photographer'), 201);
   await buyer('/auth/register', registration('client'), 201);
@@ -931,4 +953,45 @@ test('2.1 Подбор на разных фото и исключение скр
   const moderator = await admin();
   await moderator('/admin/profiles/pavel/moderation', { hidden:true,reason:'Проверка' }, 200, 'PUT');
   assert.equal((await api('/visual-index')).vectors['/images/product.webp'],undefined);
+});
+
+test('Замена приложения и восстановление снимка сохраняют аккаунты, фото и заказ', async t => {
+  const { dir, buyer, owner, booking, image, env, start, stop } = await marketplace(t,{production:true});
+  const order = await buyer('/orders',booking,201);
+  const bytes = await owner(image.url.slice(4));
+  const next = join(dir,'new-app');
+  mkdirSync(next);
+  for (const name of readdirSync(cwd).filter(n => n.endsWith('.mjs') || ['public','owner.json','sample-vectors.json','package.json'].includes(n))) {
+    cpSync(join(cwd,name),join(next,name),{recursive:true});
+  }
+  symlinkSync(join(cwd,'node_modules'),join(next,'node_modules'),'junction');
+  const copies = join(dir,'copies');
+  env.KADR_REQUIRE_DB='1';
+  execFileSync(process.execPath,['backup.mjs'],{cwd:next,env:{...env,KADR_BACKUP_DIR:copies}});
+  for (const folder of [dir,join(copies,readdirSync(copies)[0])]) {
+    await stop();
+    env.KADR_DATA_DIR=folder;
+    await start(false,false,false,next);
+    assert.equal((await buyer('/session')).user.role,'client');
+    assert.equal((await owner('/session')).user.role,'photographer');
+    assert.deepEqual(await owner(image.url.slice(4)),bytes);
+    assert.equal((await buyer('/orders/'+order.id)).id,order.id);
+    assert.equal(existsSync(join(next,'data')),false);
+  }
+});
+
+test('Администратор Amvera отвергает /app/data до открытия базы', () => {
+  assert.throws(()=>execFileSync(process.execPath,['server.mjs','--create-admin',email],{
+    cwd,env:{...process.env,AMVERA:'1',KADR_ORIGIN:'https://ra.ru',KADR_DATA_DIR:'/app/data'},stdio:'pipe'
+  }),/KADR_DATA_DIR/);
+});
+
+test('При нехватке места резервирование завершается до создания снимка', async t => {
+  const { dir,env,stop } = await fixture(t,{production:true});
+  await stop();
+  const fake = "import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module'; fs.statfsSync=()=>({blocks:100,bavail:1,bsize:4096}); syncBuiltinESMExports()";
+  const args = ['--import','data:text/javascript,'+encodeURIComponent(fake),'backup.mjs'];
+  assert.throws(()=>execFileSync(process.execPath,args,{env,cwd,stdio:'pipe'}),/Недостаточно места/);
+  assert.deepEqual(readdirSync(join(dir,'backups')),[]);
+  assert.ok(existsSync(join(dir,'kadr.sqlite')));
 });
